@@ -1,0 +1,23 @@
+universe = vanilla
+executable = $(condor_dir)/worker.sh
+arguments = $(extra_args:)
+
+MY.SendCredential = True
++JobFlavour = "$(flavour:workday)"
+
+request_gpus = 1
+gpus_minimum_capability = $(min_gpu_cc:8.0)
+request_cpus = $(cpus:8)
+request_memory = $(memory:80GB)
+request_disk = $(disk:30GB)
+
+should_transfer_files = YES
+when_to_transfer_output = ON_EXIT
+
+environment = "DMR_CODE_DIR=$(code_dir) DMR_DATA_DIR=$(data_dir) DMR_OUTPUT_DIR=$(output_dir) DMR_ENV_BUNDLE=$(env_bundle) DMR_STAGE_DATA=$(stage_data:0) OMP_NUM_THREADS=$(cpus:8)"
+
+output = $(log_dir)/$(job_name:train)_$(ClusterId)_$(ProcId).out
+error = $(log_dir)/$(job_name:train)_$(ClusterId)_$(ProcId).err
+log = $(log_dir)/$(job_name:train)_$(ClusterId)_$(ProcId).log
+
+queue $(n_jobs:1)

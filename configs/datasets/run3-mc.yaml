@@ -1,0 +1,19 @@
+name: run3-mc
+tag: run3-mc
+sample_tag: sim-run3-singlemu-v001
+family: run3
+is_data: false
+com_energy: 13.6
+label: '$\mu^+\mu^- + \mathrm{Run\ 3\ PU}$'
+
+cmssw:
+  version: CMSSW_14_0_21_patch1
+  era: Run3_2024
+  global_tag: 140X_mcRun3_2024_realistic_v26
+  geometry: "DB:Extended"
+
+split:
+  train: 150000
+  val: 49000
+  test: 50000
+  seed: 42

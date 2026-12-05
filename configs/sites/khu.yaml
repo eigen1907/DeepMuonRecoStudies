@@ -1,0 +1,17 @@
+site: khu
+scheduler: slurm
+
+cmssw:
+  runtime: apptainer
+  scram_arch: el8_amd64_gcc12
+  work_dir: ${workspace_dir}/CMSSW
+  cmsset_script: ${workspace_dir}/CMSSW/runtime/cmsset_default.sh
+  apptainer_image: ${home}/workspace/.store/deepmuonreco/containers/cmssw-el8.sif
+
+storage:
+  base: ${home}/workspace/.store/deepmuonreco
+  output_root: ${home}/workspace/.store/deepmuonreco/output
+  chunk_root: ${home}/workspace/.store/deepmuonreco/chunk
+
+default_dataset: phase2-mc
+local_gpus: [0, 1, 2, 3]

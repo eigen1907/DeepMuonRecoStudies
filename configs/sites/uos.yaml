@@ -1,0 +1,14 @@
+site: uos
+scheduler: condor
+
+cmssw:
+  runtime: cvmfs
+  scram_arch: el9_amd64_gcc12
+  cmsset_script: /cvmfs/cms.cern.ch/cmsset_default.sh
+  work_dir: ${workspace_dir}/CMSSW
+
+storage:
+  base: /hdfs/store/user/${user}/deepmuonreco
+  output_root: /hdfs/store/user/${user}/deepmuonreco/output
+
+default_dataset: run3-data

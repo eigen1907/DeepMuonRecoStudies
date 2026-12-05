@@ -1,0 +1,6 @@
+exp_name: phase2-mc
+condor:
+  flavour: tomorrow
+hydra_args:
+  - exp=phase2-mc
+  - optim.max_epochs=100

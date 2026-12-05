@@ -1,0 +1,19 @@
+name: run3-data
+tag: run3-data
+sample_tag: data-run3-muon0-2024cde-v001
+family: run3
+is_data: true
+com_energy: 13.6
+label: Run 3 Muon0 data (2024CDE)
+
+cmssw:
+  version: CMSSW_14_0_21_patch1
+  era: Run3_2024
+  global_tag: 140X_dataRun3_v20
+  input_list: ${studies_dir}/metadata/inputs/data-run3-muon0-2024cde-v001.txt
+
+split:
+  train: 150000
+  val: 49000
+  test: 50000
+  seed: 42

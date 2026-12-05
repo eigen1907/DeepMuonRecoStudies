@@ -1,0 +1,19 @@
+name: phase2-mc
+tag: phase2-mc
+sample_tag: phase2-mc-v001
+family: phase2
+is_data: false
+com_energy: 14.0
+label: '$\mu^+\mu^- + 200\,\mathrm{PU}$'
+
+cmssw:
+  version: CMSSW_14_0_9
+  era: Phase2C17I13M9
+  global_tag: 140X_mcRun4_realistic_v4
+  geometry: GeometryExtended2026D110Reco
+
+split:
+  train: 150000
+  val: 49000
+  test: 50000
+  seed: 42

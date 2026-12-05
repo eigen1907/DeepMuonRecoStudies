@@ -1,10 +1,9 @@
 [project]
-name = "deepmuonreco-studies-py312"
+name = "deepmuonreco-studies"
 version = "0.1.0"
 requires-python = ">=3.12"
 
 dependencies = [
-    "ipykernel",
     "numpy",
     "awkward",
     "uproot",
@@ -13,5 +12,14 @@ dependencies = [
     "h5py",
     "hist",
     "mplhep",
+    "pyyaml",
     "scipy>=1.18.1",
 ]
+
+[build-system]
+requires = ["uv_build>=0.10.8,<0.12.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "studies"
+module-root = "src"

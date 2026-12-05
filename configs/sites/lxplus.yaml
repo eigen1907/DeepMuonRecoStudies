@@ -1,0 +1,30 @@
+site: lxplus
+scheduler: condor
+
+cmssw:
+  runtime: cvmfs
+  scram_arch: el9_amd64_gcc12
+  cmsset_script: /cvmfs/cms.cern.ch/cmsset_default.sh
+  work_dir: ${workspace_dir}/cmssw
+
+storage:
+  eos_base: /eos/user/${user_initial}/${user}/deepmuonreco
+  base: /eos/user/${user_initial}/${user}/deepmuonreco
+  output_root: /eos/user/${user_initial}/${user}/deepmuonreco/output
+  env_bundle: /eos/user/${user_initial}/${user}/deepmuonreco/env/deepmuonreco-env.tar.zst
+
+default_dataset: phase2-mc
+
+phase2_raw:
+  dir: /eos/user/${user_initial}/${user}/deepmuonreco/output/01_sample/phase2-mc
+  default_file: /eos/user/${user_initial}/${user}/deepmuonreco/output/01_sample/phase2-mc/41ea10ad-0471-4681-8bb1-140d3759674a.root
+
+# Full Phase-2 train.h5 + val.h5 is ~260 GB (~50 GB peak RAM when loading needed branches),
+# so default to reading selected branches directly from EOS (stage_data: false) with 80 GB RAM.
+condor:
+  flavour: workday
+  memory: 80GB
+  cpus: 8
+  disk: 30GB
+  min_gpu_cc: "8.0"
+  stage_data: false

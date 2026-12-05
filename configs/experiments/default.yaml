@@ -1,0 +1,5 @@
+exp_name: phase2-mc
+condor:
+  flavour: workday
+hydra_args:
+  - exp=phase2-mc

@@ -3,7 +3,8 @@
 docs/
 
 # Study datasets, models, predictions and figures
-output/
+/output
+.condor_logs/
 
 # Large analysis files
 *.root

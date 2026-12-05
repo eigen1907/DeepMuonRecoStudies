@@ -10,7 +10,7 @@ studies=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 model_repo="$(dirname -- "$studies")/DeepMuonReco"
 
 model=""
-dataset="phase2-mc"
+dataset=""
 data_dir_override=""
 split_mode="both"
 extra_args=()
@@ -31,10 +31,6 @@ done
   echo "ERROR: $model_repo/.venv missing. Run: bash scripts/setup_env.sh" >&2; exit 1;
 }
 
-# shellcheck source=../../configs/load.sh
-source "$studies/configs/load.sh" "$dataset"
-data_dir="${data_dir_override:-$studies/output/02_dataset/$DMR_DATASET_TAG}"
-
 model_abs=$(readlink -f "$model")
 if [[ -f "$model_abs" ]]; then
   ckpt="$model_abs"
@@ -46,6 +42,18 @@ fi
 
 exp_name=$(basename "$(dirname "$run_root")")
 run_name=$(basename "$run_root")
+if [[ -z "$dataset" ]]; then
+  if [[ -f "$studies/configs/datasets/$exp_name.yaml" ]]; then
+    dataset="$exp_name"
+  else
+    dataset="phase2-mc"
+  fi
+fi
+
+# shellcheck source=../../configs/load.sh
+source "$studies/configs/load.sh" "$dataset"
+data_dir="${data_dir_override:-$studies/output/02_dataset/$DMR_DATASET_TAG}"
+
 data_abs=$(readlink -f "$data_dir")
 eval_tag=$(basename "$data_abs")
 pred_dir="$studies/output/05_predict/$exp_name/$run_name/$eval_tag"

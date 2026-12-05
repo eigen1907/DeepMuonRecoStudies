@@ -8,7 +8,7 @@ from pathlib import Path
 
 from studies.config import load_config
 from studies.eval_model import evaluate_and_plot_model
-from studies.paths import DEFAULT_TEST_H5, STAGE_DIRS
+from studies.paths import CONFIGS, DEFAULT_TEST_H5, STAGE_DIRS, resolve_run_root, run_key
 
 
 def main() -> None:
@@ -16,7 +16,7 @@ def main() -> None:
     parser.add_argument("--model", type=Path, required=True,
                         help="Trained model run directory or checkpoints/best.pt")
     parser.add_argument("--dataset", default=None,
-                        help="Dataset config under configs/datasets/ (phase2-mc, run3-mc, run3-data)")
+                        help="Dataset config under configs/datasets/ (default: inferred from --model)")
     parser.add_argument("--h5", type=Path, default=None,
                         help="Explicit test.h5 path (default: output/02_dataset/<dataset>/test.h5)")
     parser.add_argument("--working-points", type=Path, default=None,
@@ -26,13 +26,19 @@ def main() -> None:
     parser.add_argument("--cms-label", default="Private Work",
                         help="CMS plot label (e.g. 'Private Work', 'Simulation Preliminary')")
     parser.add_argument("--output", type=Path, default=None,
-                        help="Output directory (default: output/06_eval_model/<exp>/<run>/<eval_dataset>)")
+                        help="Output directory (default: output/06_eval_model/<train_dataset>/<run>/<eval_dataset>)")
     args = parser.parse_args()
+
+    inferred_ds = args.dataset
+    if inferred_ds is None and args.h5 is None:
+        train_ds = run_key(resolve_run_root(args.model)).parts[0]
+        if (CONFIGS / "datasets" / f"{train_ds}.yaml").is_file():
+            inferred_ds = train_ds
 
     if args.h5 is not None:
         test_h5 = args.h5
-    elif args.dataset is not None:
-        cfg = load_config(dataset=args.dataset)
+    elif inferred_ds is not None:
+        cfg = load_config(dataset=inferred_ds)
         test_h5 = STAGE_DIRS["02_dataset"] / cfg["DMR_DATASET_TAG"] / "test.h5"
     else:
         test_h5 = DEFAULT_TEST_H5
@@ -40,7 +46,7 @@ def main() -> None:
     evaluate_and_plot_model(
         model=args.model,
         test_h5=test_h5,
-        dataset_name=args.dataset,
+        dataset_name=inferred_ds,
         wp_file=args.working_points,
         output_dir=args.output,
         cms_label=args.cms_label,

@@ -99,6 +99,9 @@ fi
 preset_args="${DMR_HYDRA_ARGS:-}"
 user_args="${extra_args[*]:-}"
 args_str=$(echo "$preset_args $user_args" | xargs)
+if [[ " $args_str " != *" exp="* ]]; then
+  args_str=$(echo "exp=$DMR_DATASET_TAG $args_str" | xargs)
+fi
 
 echo "Submitting HTCondor GPU job:"
 echo "  config     = site=$DMR_SITE, dataset=$DMR_DATASET_NAME, experiment=${experiment:-<none>}"

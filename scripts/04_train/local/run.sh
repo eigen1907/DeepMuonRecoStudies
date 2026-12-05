@@ -36,6 +36,9 @@ fi
 data_dir="$studies/output/02_dataset/$DMR_DATASET_TAG"
 log_dir="$studies/output/04_model"
 read -r -a preset_arr <<< "${DMR_HYDRA_ARGS:-}"
+if [[ " ${preset_arr[*]:-} ${extra_args[*]:-} " != *" exp="* ]]; then
+  preset_arr=("exp=$DMR_DATASET_TAG" "${preset_arr[@]}")
+fi
 
 cd "$studies/../DeepMuonReco"
 session="${experiment}-$(date +%y%m%d-%H%M%S)-$$"

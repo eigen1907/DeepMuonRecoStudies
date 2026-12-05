@@ -42,7 +42,6 @@ def main() -> None:
     staged_h5 = stage_h5_to_local(h5_path, args.local_cache)
     counts, maps, truth = read_sample(staged_h5)
     plot_dataset_sample(
-        prefix=cfg.get("DMR_SAMPLE_FAMILY", "phase2"),
         counts=counts,
         maps=maps,
         truth=truth,

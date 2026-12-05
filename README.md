@@ -35,7 +35,10 @@ output/ -> EOS          모든 산출물 (/eos/user/j/joshin/deepmuonreco/output
 ```
 
 > - `DeepMuonRecoNtuplizer`는 순수 CMSSW 패키지(`Analyzer/`, `Phase2/test/`, `Run3/{python,test}/`)만 유지한다.
-> - Stage `05_predict`, `06_eval_model`, `09_eval_cmssw`는 `<model>/<eval_dataset>/` 2축 구조로 저장해 cross-sample 평가 시 결과가 겹치지 않는다.
+> - 모든 `output/<stage>/`는 **데이터셋(`<dataset>`)을 최상위, 그 하위에 캠페인/런(`<run>`)**을 두는 일관된 계층을 사용한다:
+>   - `01_sample/<dataset>/`, `02_dataset/<dataset>/`, `03_eval_dataset/<dataset>/`
+>   - `04_model/<train_dataset>/<run>/`, `07_onnx/<train_dataset>/<run>/`
+>   - `05_predict/<train_dataset>/<run>/<eval_dataset>/`, `06_eval_model/<train_dataset>/<run>/<eval_dataset>/`, `09_eval_cmssw/<train_dataset>/<run>/<eval_dataset>/`
 > - HTCondor 이벤트 로그만 EOS FUSE `flock` 충돌을 피하기 위해 AFS의 `.condor_logs/`에 기록한다.
 
 ## 초기 환경 준비 (lxplus)
@@ -114,8 +117,8 @@ bash scripts/08_cmssw_setup/check.sh --build  # scram b -j 8
 RUN=phase2-mc/<run> bash scripts/09_eval_cmssw/run.sh all
 
 # 기존 결과에서 타이밍 플롯만 다시 그리기 (승인 시 --cms-label "Simulation Preliminary")
-uv run python scripts/09_eval_cmssw/plot.py --run baseline-01 --dataset phase2-mc
+uv run python scripts/09_eval_cmssw/plot.py --run phase2-mc/baseline-01
 
 # validationOutput EDM 물리 일치 및 보존율 검증 (CMSSW 환경)
-python3 scripts/09_eval_cmssw/validate.py --run baseline-01 --dataset phase2-mc
+python3 scripts/09_eval_cmssw/validate.py --run phase2-mc/baseline-01
 ```

@@ -5,26 +5,26 @@
 #   bash scripts/09_eval_cmssw/run.sh CASE|all [RAW_INPUT] [EVENTS=100] [THRESHOLD=auto]
 #
 # Optional environment overrides:
-#   RUN=phase2-mc/baseline-01       Model run key under output/07_onnx/
-#   DATASET=phase2-mc               Eval dataset label under output/09_eval_cmssw/<run>/
+#   RUN=phase2-mc/baseline-01       Model run key (<train_dataset>/<run>) under output/07_onnx/
+#   DATASET=phase2-mc               Eval dataset label under output/09_eval_cmssw/<train_dataset>/<run>/
 #   MODEL_PATH=/path/to/model.onnx  Explicit ONNX model path override
 set -eo pipefail
 
 studies=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 workspace=$(dirname -- "$studies")
+run_key=${RUN:-phase2-mc/baseline-01}
+train_dataset=${run_key%%/*}
+eval_dataset=${DATASET:-$train_dataset}
 # shellcheck source=../../configs/load.sh
-source "$studies/configs/load.sh" "${DATASET:-phase2-mc}"
+source "$studies/configs/load.sh" "$eval_dataset"
 
 mode=${1:-}
 input=${2:-${DMR_PHASE2_RAW_DEFAULT:-}}
 events=${3:-100}
 threshold=${4:-}
 
-run_key=${RUN:-phase2-mc/baseline-01}
-run_label=$(basename "$run_key")
-eval_dataset=${DATASET:-phase2-mc}
 model_path=${MODEL_PATH:-$studies/output/07_onnx/$run_key/model.onnx}
-eval_root="$studies/output/09_eval_cmssw/$run_label/$eval_dataset"
+eval_root="$studies/output/09_eval_cmssw/$run_key/$eval_dataset"
 runs_root="$eval_root/runs"
 plots_root="$eval_root/plots"
 

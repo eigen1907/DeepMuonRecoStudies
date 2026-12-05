@@ -1,6 +1,6 @@
-exp_name: phase2-mc-sanity
+exp_name: ${dataset}
 condor:
   flavour: espresso
 hydra_args:
   - mode=sanity-check
-  - exp=phase2-mc-sanity
+  - exp=${dataset}

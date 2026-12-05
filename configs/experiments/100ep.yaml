@@ -1,6 +1,6 @@
-exp_name: phase2-mc
+exp_name: ${dataset}
 condor:
   flavour: tomorrow
 hydra_args:
-  - exp=phase2-mc
+  - exp=${dataset}
   - optim.max_epochs=100

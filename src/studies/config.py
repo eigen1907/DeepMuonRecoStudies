@@ -80,7 +80,8 @@ def load_yaml_config(
 
     exp_cfg: dict[str, Any] = {}
     if experiment:
-        exp_cfg = _load_yaml(CONFIGS / "experiments" / f"{experiment}.yaml", ctx)
+        exp_ctx = {**ctx, "dataset": str(dataset_cfg.get("tag", dataset_name))}
+        exp_cfg = _load_yaml(CONFIGS / "experiments" / f"{experiment}.yaml", exp_ctx)
 
     return {
         "site": site_cfg,

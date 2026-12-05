@@ -151,7 +151,6 @@ def save_map(output: Path, counts: np.ndarray, com: float, kind: str,
 
 
 def plot_dataset_sample(
-    prefix: str,
     counts: dict[str, np.ndarray],
     maps: dict[str, np.ndarray],
     truth: bool,
@@ -169,7 +168,7 @@ def plot_dataset_sample(
         objects += [("matched_muons", "Matched Muons", "C2"), ("truth_muons", "Truth Muons", red)]
     for key, label, color in objects:
         bins = (3, -0.5, 2.5) if key in ("matched_muons", "truth_muons") else None
-        save_hist(output_dir / f"{prefix}_{key}.png", [(counts[key], label, color)],
+        save_hist(output_dir / f"{key}.png", [(counts[key], label, color)],
                   "Number of Objects", title, com, data, bins, cms_label=cms_label)
     for filename, xlabel, items in (
         ("segments", "Number of Segments", [("dt", "DT", "C0"), ("csc", "CSC", "C1"),
@@ -180,10 +179,10 @@ def plot_dataset_sample(
                                               ("hits", "RPC & GEM Hits", "C1"),
                                               ("primitives", "All Muon Detector Primitives", red)]),
     ):
-        save_hist(output_dir / f"{prefix}_{filename}.png",
+        save_hist(output_dir / f"{filename}.png",
                   [(counts[key], label, color) for key, label, color in items],
                   xlabel, title, com, data, cms_label=cms_label)
     for key, image in maps.items():
         if key != "truth_matched" or truth:
-            save_map(output_dir / f"{prefix}_{key}_pt_eta.png", image, com, key,
+            save_map(output_dir / f"{key}_pt_eta.png", image, com, key,
                      data=data, cms_label=cms_label)

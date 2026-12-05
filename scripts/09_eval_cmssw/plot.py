@@ -17,18 +17,20 @@ from studies.paths import DEFAULT_DATASET_TAG, STAGE_DIRS
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--run", default="baseline-01",
-                        help="Run label under output/09_eval_cmssw/ (used when --input/--output omitted)")
-    parser.add_argument("--dataset", default=DEFAULT_DATASET_TAG,
-                        help="Eval dataset label under output/09_eval_cmssw/<run>/")
+    parser.add_argument("--run", default="phase2-mc/baseline-01",
+                        help="Model run key (<train_dataset>/<run>) under output/09_eval_cmssw/")
+    parser.add_argument("--dataset", default=None,
+                        help="Eval dataset label under output/09_eval_cmssw/<train_dataset>/<run>/ (default: <train_dataset>)")
     parser.add_argument("--cms-label", default="Private Work",
                         help="CMS plot label (e.g. 'Private Work', 'Simulation Preliminary')")
     parser.add_argument("--input", type=Path, default=None)
     parser.add_argument("--output", type=Path, default=None)
     args = parser.parse_args()
 
-    input_dir = args.input or (STAGE_DIRS["09_eval_cmssw"] / args.run / args.dataset / "runs")
-    output_dir = args.output or (STAGE_DIRS["09_eval_cmssw"] / args.run / args.dataset / "plots")
+    run_path = Path(args.run)
+    eval_dataset = args.dataset or (run_path.parts[0] if len(run_path.parts) >= 2 else DEFAULT_DATASET_TAG)
+    input_dir = args.input or (STAGE_DIRS["09_eval_cmssw"] / run_path / eval_dataset / "runs")
+    output_dir = args.output or (STAGE_DIRS["09_eval_cmssw"] / run_path / eval_dataset / "plots")
     try:
         plot_benchmark_suite(input_dir, output_dir, cms_label=args.cms_label)
     except (OSError, ValueError, KeyError, TypeError) as error:

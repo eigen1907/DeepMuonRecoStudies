@@ -1,10 +1,7 @@
-"""Dataset plots from H5 ntuples, using the stored good-track selection.
+"""Dataset distribution aggregation and slide-style plotting from H5 ntuples."""
 
-Run from the repository root with ``uv run python scripts/plot_dataset.py``.
-All events are processed by default, reading 128 events at a time.
-"""
+from __future__ import annotations
 
-import argparse
 from pathlib import Path
 
 import h5py
@@ -16,47 +13,53 @@ import matplotlib.pyplot as plt
 import mplhep as hep
 import numpy as np
 
-from plot_style import color_scale
+from studies.plot_style import color_scale
 
 
 plt.style.use(hep.style.CMS)
-ROOT = Path(__file__).resolve().parents[1]
-DATASET = ROOT / "output/dataset"
-OUTPUT = ROOT / "output/plots"
+
 PRIMITIVES = {
-    "dt": "dt_seg_pos_x", "csc": "csc_seg_pos_x", "gem_seg": "gem_seg_pos_x",
-    "rpc": "rpc_hit_pos_x", "gem_hit": "gem_hit_pos_x",
+    "dt": "dt_seg_pos_x",
+    "csc": "csc_seg_pos_x",
+    "gem_seg": "gem_seg_pos_x",
+    "rpc": "rpc_hit_pos_x",
+    "gem_hit": "gem_hit_pos_x",
 }
 PT_EDGES = np.linspace(0, 10, 101)
 ETA_EDGES = np.linspace(-3, 3, 61)
 CHUNK_EVENTS = 128
 
 
-def read_sample(path, phase2):
-    """Read needed branches in event chunks; retain counts and 2D bin sums."""
-    with h5py.File(path) as file:
+def read_sample(path: Path) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], bool]:
+    """Read needed branches in event chunks; retain counts and 2D (pT, eta) bin sums."""
+    with h5py.File(path, "r") as file:
         total = len(file["track_is_trk_muon"])
-        stop = total
+        has_kinematics = "track_pt" in file and "track_eta" in file
         truth = all(k in file for k in ("track_is_matched_muon", "tp_pdg_id", "tp_status"))
         if truth:
-            probe = slice(0, min(stop, 8))
+            probe = slice(0, min(total, 8))
             truth = any(len(x) for x in file["tp_pdg_id"][probe]) and any(
                 np.any(x >= 0) for x in file["track_is_matched_muon"][probe]
             )
+
         keys = {"track_is_trk_muon", "track_is_good_track", *PRIMITIVES.values()}
-        if phase2:
+        if has_kinematics:
             keys.update(("track_pt", "track_eta"))
         if truth:
             keys.update(("track_is_matched_muon", "tp_pdg_id", "tp_status"))
 
         counts = {key: [] for key in ("tracks", "tracker_muons", "matched_muons", "truth_muons", *PRIMITIVES)}
-        maps = {
-            key: np.zeros((100, 60), dtype=np.float64)
-            for key in ("tracks", "tracker_muons", "truth_matched")
-        } if phase2 else {}
+        maps = (
+            {
+                key: np.zeros((100, 60), dtype=np.float64)
+                for key in ("tracks", "tracker_muons", "truth_matched")
+            }
+            if has_kinematics
+            else {}
+        )
 
-        for start in range(0, stop, CHUNK_EVENTS):
-            end = min(stop, start + CHUNK_EVENTS)
+        for start in range(0, total, CHUNK_EVENTS):
+            end = min(total, start + CHUNK_EVENTS)
             chunk = {key: file[key][start:end] for key in keys}
             points = {key: ([], []) for key in maps}
             for i in range(end - start):
@@ -71,7 +74,7 @@ def read_sample(path, phase2):
                     pdg, status = chunk["tp_pdg_id"][i], chunk["tp_status"][i]
                     counts["matched_muons"].append(int(np.count_nonzero(selected & matched)))
                     counts["truth_muons"].append(int(np.count_nonzero((np.abs(pdg) == 13) & (status == 1))))
-                if phase2:
+                if has_kinematics:
                     pt, eta = chunk["track_pt"][i], chunk["track_eta"][i]
                     valid = selected & np.isfinite(pt) & np.isfinite(eta)
                     categories = {"tracks": valid, "tracker_muons": valid & muon}
@@ -83,20 +86,21 @@ def read_sample(path, phase2):
             for name, (pt_parts, eta_parts) in points.items():
                 if pt_parts:
                     maps[name] += np.histogram2d(
-                        np.concatenate(pt_parts), np.concatenate(eta_parts),
+                        np.concatenate(pt_parts),
+                        np.concatenate(eta_parts),
                         bins=(PT_EDGES, ETA_EDGES),
                     )[0]
-        print(f"{path.name}: {stop} events, truth {'available' if truth else 'unavailable'}")
+        print(f"{path.name}: {total:,} events, truth={'available' if truth else 'unavailable'}, 2D={'yes' if has_kinematics else 'no'}")
 
-    counts = {name: np.asarray(values) for name, values in counts.items()}
-    counts["dt_csc"] = counts["dt"] + counts["csc"]
-    counts["segments"] = counts["dt_csc"] + counts["gem_seg"]
-    counts["hits"] = counts["rpc"] + counts["gem_hit"]
-    counts["primitives"] = counts["dt_csc"] + counts["hits"]
-    return counts, maps, truth
+    arr_counts = {name: np.asarray(values) for name, values in counts.items()}
+    arr_counts["dt_csc"] = arr_counts["dt"] + arr_counts["csc"]
+    arr_counts["segments"] = arr_counts["dt_csc"] + arr_counts["gem_seg"]
+    arr_counts["hits"] = arr_counts["rpc"] + arr_counts["gem_hit"]
+    arr_counts["primitives"] = arr_counts["dt_csc"] + arr_counts["hits"]
+    return arr_counts, maps, truth
 
 
-def bins_for(*arrays):
+def bins_for(*arrays: np.ndarray) -> tuple[int, float, float]:
     top = float(np.percentile(np.concatenate(arrays), 99.5)) * 1.05
     if top <= 0:
         return 25, 0, 1
@@ -105,8 +109,8 @@ def bins_for(*arrays):
     return 25, 0, edge * scale
 
 
-def save_hist(output, items, xlabel, title, com, data, bins=None):
-    """items are (values, legend label, color); the whole image has one Axes."""
+def save_hist(output: Path, items, xlabel: str, title: str, com: float, data: bool,
+              bins=None, cms_label: str = "Private Work") -> None:
     bins = bins or bins_for(*(values for values, _, _ in items))
     fig, ax = plt.subplots(figsize=(10, 8))
     for values, label, color in items:
@@ -117,13 +121,14 @@ def save_hist(output, items, xlabel, title, com, data, bins=None):
     ax.set(xlim=(bins[1], bins[2]), ylim=(0, None), xlabel=xlabel, ylabel="Normalized")
     ax.legend(title=title)
     fig.tight_layout()
-    hep.cms.label("Private Work", ax=ax, data=data, com=com, fontsize=24)
+    hep.cms.label(cms_label, ax=ax, data=data, com=com, fontsize=24)
     fig.savefig(output, dpi=150, bbox_inches="tight")
     plt.close(fig)
     print(output)
 
 
-def save_map(output, counts, com, kind):
+def save_map(output: Path, counts: np.ndarray, com: float, kind: str,
+             data: bool = False, cms_label: str = "Private Work") -> None:
     if counts.sum() == 0:
         return
     density = counts / (counts.sum() * np.diff(PT_EDGES)[0] * np.diff(ETA_EDGES)[0])
@@ -131,30 +136,41 @@ def save_map(output, counts, com, kind):
     fig, ax = plt.subplots(figsize=(10, 8))
     image = ax.pcolormesh(PT_EDGES, ETA_EDGES, np.ma.masked_equal(density.T, 0),
                           cmap="viridis", vmin=0, vmax=maximum, shading="auto")
-    label = {"tracks": "Tracker Track", "tracker_muons": "Tracker Muon",
-             "truth_matched": "Truth-Matched Track"}[kind]
-    ax.set(xlim=(0, 10), ylim=(-3, 3), xlabel=rf"{label} $p_T$ [GeV]",
-           ylabel=rf"{label} $\eta$")
+    label = {
+        "tracks": "Tracker Track",
+        "tracker_muons": "Tracker Muon",
+        "truth_matched": "Truth-Matched Track",
+    }[kind]
+    ax.set(xlim=(0, 10), ylim=(-3, 3), xlabel=rf"{label} $p_T$ [GeV]", ylabel=rf"{label} $\eta$")
     fig.subplots_adjust(left=0.12, right=0.76, bottom=0.12, top=0.88)
-    hep.cms.label("Private Work", ax=ax, data=False, com=com, fontsize=24)
+    hep.cms.label(cms_label, ax=ax, data=data, com=com, fontsize=24)
     color_scale(ax, image, "Normalized")
     fig.savefig(output, dpi=150, bbox_inches="tight")
     plt.close(fig)
     print(output)
 
 
-def save_sample(name, counts, maps, truth, output_dir):
-    data = name == "run3"
-    title = "Run 3 Muon0 data (2024CDE)" if data else r"$\mu^{+}\mu^{-}$ + 200 PU"
-    com = 13.6 if data else 14.0
+def plot_dataset_sample(
+    prefix: str,
+    counts: dict[str, np.ndarray],
+    maps: dict[str, np.ndarray],
+    truth: bool,
+    output_dir: Path,
+    *,
+    data: bool,
+    title: str,
+    com: float,
+    cms_label: str = "Private Work",
+) -> None:
+    output_dir.mkdir(parents=True, exist_ok=True)
     red = "#e43d42"
     objects = [("tracks", "Tracker Tracks", "C0"), ("tracker_muons", "Tracker Muons", red)]
     if truth:
         objects += [("matched_muons", "Matched Muons", "C2"), ("truth_muons", "Truth Muons", red)]
     for key, label, color in objects:
         bins = (3, -0.5, 2.5) if key in ("matched_muons", "truth_muons") else None
-        save_hist(output_dir / f"{name}_{key}.png", [(counts[key], label, color)],
-                  "Number of Objects", title, com, data, bins)
+        save_hist(output_dir / f"{prefix}_{key}.png", [(counts[key], label, color)],
+                  "Number of Objects", title, com, data, bins, cms_label=cms_label)
     for filename, xlabel, items in (
         ("segments", "Number of Segments", [("dt", "DT", "C0"), ("csc", "CSC", "C1"),
                                             ("gem_seg", "GEM", "C2"), ("segments", "All Segments", "C3")]),
@@ -164,24 +180,10 @@ def save_sample(name, counts, maps, truth, output_dir):
                                               ("hits", "RPC & GEM Hits", "C1"),
                                               ("primitives", "All Muon Detector Primitives", red)]),
     ):
-        save_hist(output_dir / f"{name}_{filename}.png",
-                  [(counts[key], label, color) for key, label, color in items], xlabel, title, com, data)
+        save_hist(output_dir / f"{prefix}_{filename}.png",
+                  [(counts[key], label, color) for key, label, color in items],
+                  xlabel, title, com, data, cms_label=cms_label)
     for key, image in maps.items():
         if key != "truth_matched" or truth:
-            save_map(output_dir / f"{name}_{key}_pt_eta.png", image, com, key)
-
-
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--h5", type=Path,
-                        default=DATASET / "sim-phase2-d110-v001/test.h5")
-    args = parser.parse_args()
-    output = OUTPUT / "dataset"
-    output.mkdir(parents=True, exist_ok=True)
-    name = "run3" if "run3" in str(args.h5).lower() else "phase2"
-    counts, maps, truth = read_sample(args.h5, name == "phase2")
-    save_sample(name, counts, maps, truth, output)
-
-
-if __name__ == "__main__":
-    main()
+            save_map(output_dir / f"{prefix}_{key}_pt_eta.png", image, com, key,
+                     data=data, cms_label=cms_label)

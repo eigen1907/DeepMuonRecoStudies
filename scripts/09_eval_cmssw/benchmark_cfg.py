@@ -12,7 +12,7 @@ options.setDefault("maxEvents", 100)
 for name, default, kind, description in (
     ("mode", "baseline", VarParsing.varType.string, "Benchmark case"),
     ("threshold", 0.38735, VarParsing.varType.float, "Probability cut"),
-    ("modelPath", str(Path(__file__).resolve().parents[2] / "data/model.onnx"),
+    ("modelPath", str(Path(__file__).resolve().parents[2] / "output/07_onnx/phase2-mc/baseline-01/model.onnx"),
      VarParsing.varType.string, "ONNX model path"),
     ("validationOutput", "", VarParsing.varType.string, "Optional EDM validation file"),
 ):

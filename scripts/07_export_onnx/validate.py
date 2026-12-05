@@ -1,4 +1,7 @@
-"""Compare PyTorch and ONNX, and save three events for the CMSSW check."""
+"""Stage 07b: Compare PyTorch and ONNXRuntime outputs and save CMSSW check fixture."""
+
+import argparse
+from pathlib import Path
 
 import numpy as np
 import onnx
@@ -6,27 +9,41 @@ import onnxruntime as ort
 import torch
 
 from muonly.data.datasets import TrackerTrackSelectionDataset
-from export_onnx import INPUT_NAMES, OUTPUT, ROOT, load_model
+from export import INPUT_NAMES, ROOT, RUN, load_model, resolve_checkpoint
 
 
-DATA = ROOT / "output/dataset/sim-phase2-d110-v001/test.h5"
+DATA = ROOT / "output/02_dataset/phase2-mc/test.h5"
 
 
 @torch.inference_mode()
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", type=Path, default=RUN,
+                        help="Model run directory or checkpoints/best.pt path")
+    parser.add_argument("--onnx", type=Path, default=None,
+                        help="ONNX model path (default: output/07_onnx/<exp>/<run>/model.onnx)")
+    parser.add_argument("--h5", type=Path, default=DATA,
+                        help="Test HDF5 dataset path")
+    parser.add_argument("--events", type=int, default=3,
+                        help="Number of events to validate and dump")
+    args = parser.parse_args()
+
+    run_root, _ = resolve_checkpoint(args.model)
+    rel = Path(run_root.parent.name) / run_root.name
+    model_path = args.onnx or (ROOT / "output/07_onnx" / rel / "model.onnx")
+
     torch.set_num_threads(1)
-    wrapper, config = load_model()
-    model_path = OUTPUT / "model.onnx"
+    wrapper, config = load_model(args.model)
     graph = onnx.load(model_path)
     onnx.checker.check_model(graph)
     assert graph.ir_version <= 8, "CMSSW ONNXRuntime 1.14 requires ONNX IR <= 8"
-    dataset = TrackerTrackSelectionDataset(DATA, config.data, max_events=3)
+    dataset = TrackerTrackSelectionDataset(args.h5, config.data, max_events=args.events)
     options = ort.SessionOptions()
     options.intra_op_num_threads = 1
     options.inter_op_num_threads = 1
     session = ort.InferenceSession(str(model_path), options,
                                    providers=["CPUExecutionProvider"])
-    validation = ROOT / "output/plots/onnx/phase2-d110/baseline-01"
+    validation = model_path.parent / "validation"
     validation.mkdir(parents=True, exist_ok=True)
     with (validation / "events.txt").open("w") as fixture:
         fixture.write(f"{len(dataset)}\n")

@@ -8,7 +8,7 @@ import numpy as np
 
 
 MODES = ("baseline", "cpu_nonfilter", "cpu_filter", "gpu_nonfilter", "gpu_filter")
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def event_key(event):
@@ -131,11 +131,16 @@ def validate_edm(directory, process, threshold):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--input", type=Path, default=ROOT / "output/benchmark")
+    parser.add_argument("--run", default="baseline-01",
+                        help="Run label under output/09_eval_cmssw/ (used when --input omitted)")
+    parser.add_argument("--dataset", default="phase2-mc",
+                        help="Eval dataset label under output/09_eval_cmssw/<run>/")
+    parser.add_argument("--input", type=Path, default=None)
     parser.add_argument("--process", default="MUONBENCH")
     parser.add_argument("--threshold", type=float, default=0.38735)
     parser.add_argument("--scores", type=Path, help="Validate testMuonIdONNX_cfg.py's two score maps")
     args = parser.parse_args()
+    input_dir = args.input or (ROOT / "output/09_eval_cmssw" / args.run / args.dataset / "runs")
     if not np.isfinite(args.threshold) or not 0 <= args.threshold <= 1:
         parser.error("threshold must be a probability between 0 and 1")
     try:
@@ -149,7 +154,7 @@ def main():
                 raise ValueError("No score-test events")
             print(f"PASS: {count} events; CPU/CUDA max |score difference| = {maximum:.3g}; cut differences = 0")
         else:
-            validate_edm(args.input, args.process, args.threshold)
+            validate_edm(input_dir, args.process, args.threshold)
     except (OSError, ValueError, RuntimeError) as error:
         parser.error(str(error))
 

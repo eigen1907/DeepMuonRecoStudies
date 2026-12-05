@@ -1,18 +1,46 @@
 #!/usr/bin/env bash
-# Usage: bash runs/benchmark/run.sh CASE|all RAW_INPUT [EVENTS=100] [THRESHOLD=0.38735]
+# Stage 09: Run baseline vs CPU/CUDA ONNX Phase-2 RECO benchmark in CMSSW and plot timing.
+#
+# Usage:
+#   bash scripts/09_eval_cmssw/run.sh CASE|all [RAW_INPUT] [EVENTS=100] [THRESHOLD=auto]
+#
+# Optional environment overrides:
+#   RUN=phase2-mc/baseline-01       Model run key under output/07_onnx/
+#   DATASET=phase2-mc               Eval dataset label under output/09_eval_cmssw/<run>/
+#   MODEL_PATH=/path/to/model.onnx  Explicit ONNX model path override
 set -eo pipefail
+
 studies=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 workspace=$(dirname -- "$studies")
+# shellcheck source=../../configs/load.sh
+source "$studies/configs/load.sh" "${DATASET:-phase2-mc}"
+
 mode=${1:-}
-input=${2:-}
+input=${2:-${DMR_PHASE2_RAW_DEFAULT:-}}
 events=${3:-100}
-threshold=${4:-0.38735}
+threshold=${4:-}
+
+run_key=${RUN:-phase2-mc/baseline-01}
+run_label=$(basename "$run_key")
+eval_dataset=${DATASET:-phase2-mc}
+model_path=${MODEL_PATH:-$studies/output/07_onnx/$run_key/model.onnx}
+eval_root="$studies/output/09_eval_cmssw/$run_label/$eval_dataset"
+runs_root="$eval_root/runs"
+plots_root="$eval_root/plots"
+
+# Auto-resolve 99.9% working point via shared studies.paths CLI if threshold omitted.
+if [[ -z "$threshold" ]]; then
+  threshold=$(PYTHONPATH="$studies/src" python3 -m studies.paths \
+    --working-point "$run_key" --dataset "$eval_dataset" --model-path "$model_path")
+fi
+
 case "$mode" in
   baseline|cpu_nonfilter|cpu_filter|gpu_nonfilter|gpu_filter) modes=("$mode") ;;
   all) modes=(baseline cpu_nonfilter cpu_filter gpu_nonfilter gpu_filter) ;;
-  *) echo "Usage: $0 CASE|all RAW_INPUT [EVENTS=100] [THRESHOLD=0.38735]" >&2; exit 2 ;;
+  *) echo "Usage: $0 CASE|all [RAW_INPUT] [EVENTS=100] [THRESHOLD=auto]" >&2; exit 2 ;;
 esac
 [[ -n "$input" ]] || { echo "Pass the original, fully transferred RAW file." >&2; exit 2; }
+[[ "$mode" == baseline || -f "$model_path" ]] || { echo "ONNX model not found: $model_path" >&2; exit 2; }
 
 input=$(python3 - "$input" "$events" "$threshold" <<'PY'
 import math
@@ -49,24 +77,24 @@ for run_mode in "${modes[@]}"; do
     area=base
     backend=none
   fi
-  output="$studies/output/benchmark/$run_mode"
+  output="$runs_root/$run_mode"
   mkdir -p "$output"
   printf '%s\n' "mode=$run_mode" "input=$input" "maxEvents=$events" \
     "threshold=$threshold" "backend=$backend" > "$output/settings.txt"
   if [[ "$run_mode" != baseline ]]; then
-    printf 'modelSHA256=%s\n' "$(sha256sum "$studies/data/model.onnx" | cut -d ' ' -f 1)" >> "$output/settings.txt"
+    printf 'modelSHA256=%s\n' "$(sha256sum "$model_path" | cut -d ' ' -f 1)" >> "$output/settings.txt"
   fi
   rm -f "$output/resources.json"
-  printf 'Running %s (%s events)...\n' "$run_mode" "$events"
+  printf 'Running %s (%s events, threshold=%s)...\n' "$run_mode" "$events" "$threshold"
   (
     export SCRAM_ARCH=el9_amd64_gcc12
     source /cvmfs/cms.cern.ch/cmsset_default.sh
     cd "$workspace/cmssw/$area/CMSSW_14_0_9/src"
     eval "$(scram runtime -sh)"
     cd "$output"
-    if ! /usr/bin/time -v -o time.txt cmsRun "$studies/runs/benchmark/run_cfg.py" \
+    if ! /usr/bin/time -v -o time.txt cmsRun "$studies/scripts/09_eval_cmssw/benchmark_cfg.py" \
       "mode=$run_mode" "inputFiles=$input" "maxEvents=$events" \
-      "threshold=$threshold" "modelPath=$studies/data/model.onnx" > run.log 2>&1; then
+      "threshold=$threshold" "modelPath=$model_path" > run.log 2>&1; then
       tail -n 30 run.log >&2
       echo "Full log: $output/run.log" >&2
       exit 1
@@ -93,7 +121,8 @@ if [[ "$mode" == all && "$events" != 0 ]]; then
     source /cvmfs/cms.cern.ch/cmsset_default.sh
     cd "$workspace/cmssw/base/CMSSW_14_0_9/src"
     eval "$(scram runtime -sh)"
-    python3 "$studies/scripts/plot_benchmark.py"
+    python3 "$studies/scripts/09_eval_cmssw/plot.py" \
+      --input "$runs_root" --output "$plots_root"
   )
 else
   echo "Saved: $output"

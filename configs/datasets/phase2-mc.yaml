@@ -17,3 +17,7 @@ split:
   val: 49000
   test: 50000
   seed: 42
+
+condor:
+  memory: 48GB
+  disk: 290GB

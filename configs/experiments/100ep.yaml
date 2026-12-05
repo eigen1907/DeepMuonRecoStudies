@@ -4,3 +4,4 @@ condor:
 hydra_args:
   - exp=${dataset}
   - optim.max_epochs=100
+  - torch.precision=float32

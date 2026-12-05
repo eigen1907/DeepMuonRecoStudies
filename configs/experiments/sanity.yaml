@@ -1,6 +1,7 @@
 exp_name: ${dataset}
 condor:
-  flavour: espresso
+  flavour: microcentury
 hydra_args:
   - mode=sanity-check
   - exp=${dataset}
+  - torch.precision=float32

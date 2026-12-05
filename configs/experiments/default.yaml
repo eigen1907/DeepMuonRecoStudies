@@ -3,3 +3,4 @@ condor:
   flavour: workday
 hydra_args:
   - exp=${dataset}
+  - torch.precision=float32

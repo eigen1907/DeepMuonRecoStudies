@@ -14,8 +14,8 @@
 #   --cpus N             RequestCpus (default: 8)
 #   --disk SIZE          RequestDisk (default: 30GB)
 #   --min-gpu-cc VER     Minimum GPU compute capability (default: 8.0 for A100/H100/H200)
-#   --name LABEL         Log filename prefix (default: train)
-#   --stage              Copy train.h5/val.h5 to worker scratch (default: read directly from EOS)
+#   --name LABEL         Log filename prefix (default: <dataset>_<experiment>)
+#   --stage              Copy train.h5/val.h5 to worker scratch via xrdcp (default)
 #   --no-stage           Read H5 directly from EOS instead of copying to scratch
 #   --dry-run            Validate submit file via condor_submit -dry-run without submitting
 set -euo pipefail
@@ -34,7 +34,7 @@ memory_override=""
 cpus_override=""
 disk_override=""
 min_gpu_cc_override=""
-job_name="train"
+job_name=""
 stage_data_override=""
 dry_run="0"
 extra_args=()
@@ -64,8 +64,8 @@ done
 # shellcheck source=../../../configs/load.sh
 source "$studies/configs/load.sh" "$dataset" "$experiment"
 
-data_dir="${data_dir_override:-$(readlink -f "$studies/output/02_dataset/$DMR_DATASET_TAG")}"
-output_dir="${output_dir_override:-$(readlink -f "$studies/output/04_model")}"
+data_dir="${data_dir_override:-$DMR_OUTPUT_ROOT/02_dataset/$DMR_DATASET_TAG}"
+output_dir="${output_dir_override:-$DMR_OUTPUT_ROOT/04_model}"
 env_bundle="${DMR_ENV_BUNDLE}"
 # Keep HTCondor event logs on AFS (tiny text files) to avoid EOS FUSE flock issues.
 log_dir="$studies/.condor_logs"
@@ -73,9 +73,10 @@ log_dir="$studies/.condor_logs"
 flavour="${flavour_override:-${DMR_CONDOR_FLAVOUR:-workday}}"
 memory="${memory_override:-${DMR_CONDOR_MEMORY:-80GB}}"
 cpus="${cpus_override:-${DMR_CONDOR_CPUS:-8}}"
-disk="${disk_override:-${DMR_CONDOR_DISK:-30GB}}"
+disk="${disk_override:-${DMR_CONDOR_DISK:-300GB}}"
 min_gpu_cc="${min_gpu_cc_override:-${DMR_CONDOR_MIN_GPU_CC:-8.0}}"
-stage_data="${stage_data_override:-${DMR_CONDOR_STAGE_DATA:-0}}"
+stage_data="${stage_data_override:-${DMR_CONDOR_STAGE_DATA:-1}}"
+job_name="${job_name:-${DMR_DATASET_TAG}_${experiment:-train}}"
 
 mkdir -p "$log_dir"
 
@@ -101,6 +102,9 @@ user_args="${extra_args[*]:-}"
 args_str=$(echo "$preset_args $user_args" | xargs)
 if [[ " $args_str " != *" exp="* ]]; then
   args_str=$(echo "exp=$DMR_DATASET_TAG $args_str" | xargs)
+fi
+if [[ -n "$experiment" && " $args_str " != *" run="* ]]; then
+  args_str=$(echo "$args_str run=${experiment}_$(date +%y%m%d-%H%M%S)" | xargs)
 fi
 
 echo "Submitting HTCondor GPU job:"

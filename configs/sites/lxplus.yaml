@@ -19,12 +19,13 @@ phase2_raw:
   dir: /eos/user/${user_initial}/${user}/deepmuonreco/output/01_sample/phase2-mc
   default_file: /eos/user/${user_initial}/${user}/deepmuonreco/output/01_sample/phase2-mc/41ea10ad-0471-4681-8bb1-140d3759674a.root
 
-# Full Phase-2 train.h5 + val.h5 is ~260 GB (~50 GB peak RAM when loading needed branches),
-# so default to reading selected branches directly from EOS (stage_data: false) with 80 GB RAM.
+# Stage H5 files via xrdcp to worker NVMe scratch (avoids slow EOS FUSE vlen seeks).
+# CERN Batch auto-scales RequestCpus = ceil(RequestMemory / 3 GB); per-dataset overrides
+# live under configs/datasets/*.yaml.
 condor:
   flavour: workday
-  memory: 80GB
+  memory: 48GB
   cpus: 8
-  disk: 30GB
-  min_gpu_cc: "8.0"
-  stage_data: false
+  disk: 290GB
+  min_gpu_cc: "7.0"
+  stage_data: true

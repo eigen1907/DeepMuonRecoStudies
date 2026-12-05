@@ -102,7 +102,7 @@ def to_env_vars(cfg: dict[str, Any]) -> dict[str, str]:
     s_cmssw = site.get("cmssw", {})
     s_store = site.get("storage", {})
     s_raw = site.get("phase2_raw", {})
-    s_condor = {**site.get("condor", {}), **exp.get("condor", {})}
+    s_condor = {**site.get("condor", {}), **ds.get("condor", {}), **exp.get("condor", {})}
     d_cmssw = ds.get("cmssw", {})
     d_split = ds.get("split", {})
 

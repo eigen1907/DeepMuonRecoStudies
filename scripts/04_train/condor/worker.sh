@@ -21,14 +21,31 @@ ENV_DIR="$SCRATCH/env"
 LOCAL_LOG_DIR="$SCRATCH/model_out"
 mkdir -p "$ENV_DIR" "$LOCAL_LOG_DIR"
 
-if [[ ! -f "$DMR_DATA_DIR/train.h5" || ! -f "$DMR_DATA_DIR/val.h5" ]]; then
-  echo "ERROR: train.h5 and/or val.h5 not found in $DMR_DATA_DIR" >&2
-  ls -la "$DMR_DATA_DIR" >&2 || true
-  exit 1
-fi
+eos_stage() {
+  local src="$1" dst="$2" url="" t0 t1 dt sz
+  t0=$(date +%s)
+  if [[ "$src" =~ ^/eos/(home-|user/)([a-z0-9])/(.+)$ ]]; then
+    url="root://eoshome-${BASH_REMATCH[2]}.cern.ch//eos/user/${BASH_REMATCH[2]}/${BASH_REMATCH[3]}"
+  fi
+  if [[ -n "$url" ]] && command -v xrdcp >/dev/null 2>&1; then
+    echo "Staging via xrdcp: $url -> $dst"
+    if xrdcp -f -s "$url" "$dst"; then
+      t1=$(date +%s)
+      dt=$(( t1 > t0 ? t1 - t0 : 1 ))
+      sz=$(stat -c %s "$dst")
+      echo "Staged $(basename "$dst") ($((sz / 1000000)) MB) in ${dt}s ($((sz / 1000000 / dt)) MB/s)"
+      return 0
+    fi
+    echo "WARNING: xrdcp failed for $url, falling back to cp" >&2
+  fi
+  cp -v "$src" "$dst"
+}
 
 echo "=== Unpacking Python environment from EOS ==="
-zstd -dc "$DMR_ENV_BUNDLE" | tar -C "$ENV_DIR" -xf -
+LOCAL_BUNDLE="$SCRATCH/env_bundle.tar.zst"
+eos_stage "$DMR_ENV_BUNDLE" "$LOCAL_BUNDLE"
+zstd -dc "$LOCAL_BUNDLE" | tar -C "$ENV_DIR" -xf -
+rm -f "$LOCAL_BUNDLE"
 sed -i "s|^home = .*|home = $ENV_DIR/python/bin|" "$ENV_DIR/venv/pyvenv.cfg"
 PYTHON="$ENV_DIR/venv/bin/python"
 
@@ -44,9 +61,19 @@ if [[ "${DMR_STAGE_DATA:-1}" == "1" ]]; then
   echo "=== Staging train.h5 and val.h5 to local scratch ==="
   LOCAL_DATA_DIR="$SCRATCH/data"
   mkdir -p "$LOCAL_DATA_DIR"
-  cp -v "$DMR_DATA_DIR/train.h5" "$DMR_DATA_DIR/val.h5" "$LOCAL_DATA_DIR/"
+  eos_stage "$DMR_DATA_DIR/train.h5" "$LOCAL_DATA_DIR/train.h5"
+  eos_stage "$DMR_DATA_DIR/val.h5" "$LOCAL_DATA_DIR/val.h5"
+  [[ -s "$LOCAL_DATA_DIR/train.h5" && -s "$LOCAL_DATA_DIR/val.h5" ]] || {
+    echo "ERROR: Staged train.h5 or val.h5 is missing/empty in $LOCAL_DATA_DIR" >&2
+    exit 1
+  }
   DATA_DIR="$LOCAL_DATA_DIR"
 else
+  if [[ ! -f "$DMR_DATA_DIR/train.h5" || ! -f "$DMR_DATA_DIR/val.h5" ]]; then
+    echo "ERROR: train.h5 and/or val.h5 not found in $DMR_DATA_DIR" >&2
+    ls -la "$DMR_DATA_DIR" >&2 || true
+    exit 1
+  fi
   DATA_DIR="$DMR_DATA_DIR"
 fi
 

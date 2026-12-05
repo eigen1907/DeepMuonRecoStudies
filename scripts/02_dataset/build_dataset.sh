@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
-# Merge the completed Run3 MC ntuples and convert them with the existing converter.
+# Stage 02: Merge completed Run-3 MC ntuples (KHU) and convert to HDF5 splits.
+# Usage: bash scripts/02_dataset/build_dataset.sh [DATASET=run3-mc]
 set -euo pipefail
 
 studies=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
+dataset="${1:-run3-mc}"
+# shellcheck source=../../configs/load.sh
+source "$studies/configs/load.sh" "$dataset"
+
 python="$studies/.venv/bin/python"
 store="$HOME/workspace/.store/deepmuonreco"
-tag=sim-run3-singlemu-v001
-input="$store/chunk/$tag/ntuple"
-output="$studies/output/dataset/$tag"
+chunk_root="${DMR_CHUNK_ROOT:-$store/chunk}"
+input="$chunk_root/$DMR_SAMPLE_TAG/ntuple"
+output="$DMR_OUTPUT_ROOT/02_dataset/$DMR_DATASET_TAG"
 work="$output/.partial"
 mkdir -p "$output/filelists" "$work"
 
@@ -54,7 +59,7 @@ runtime=$(scram runtime -sh)
 eval "$runtime"
 hadd "$1" "@$2"
 IN_CONTAINER
-  "$python" -u "$studies/scripts/convert-root-to-hdf5.py" \
+  "$python" -u "$studies/scripts/02_dataset/convert_root_to_h5.py" \
     --input "$work/$split.root" --step-size "256 MB"
   mv "$work/$split.root" "$work/$split.h5" "$output/"
   echo "DONE $split"

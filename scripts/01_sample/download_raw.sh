@@ -4,8 +4,8 @@
 # Usage: bash runs/sample/download_phase2.sh [BASENAME ...]
 set -eo pipefail
 studies=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
-output=${PHASE2_RECO_DIR:-/eos/user/${USER:0:1}/$USER/deepmuonreco/phase2/reco}
-logs="$studies/output/benchmark/downloads"
+output=${PHASE2_RECO_DIR:-$studies/output/01_sample/phase2-mc}
+logs="$studies/output/01_sample/downloads"
 endpoint=${PHASE2_SOURCE_ENDPOINT:-root://cms-xrd-global.cern.ch}
 prefix=/store/mc/Phase2Spring24DIGIRECOMiniAOD/SingleMu_FlatPt-2to100/GEN-SIM-DIGI-RAW-MINIAOD/PU200_Trk1GeV_140X_mcRun4_realistic_v4-v2/2820000
 mkdir -p "$output" "$logs"

@@ -449,154 +449,195 @@ def plot_prop_targets(
     err2 = np.exp(tgt["log_err2"].numpy())
     corr12 = tgt["corr12"].numpy()
 
+    cms_blue, cms_red, cms_orange, cms_green, cms_gray = "#5790fc", "#e42536", "#f89c20", "#2f855a", "#9c9ca1"
+
+    def _finish(ax, path: Path) -> None:
+        hep.cms.label(cms_label, ax=ax, data=data, com=com, fontsize=24)
+        ax.figure.savefig(path, dpi=150, bbox_inches="tight")
+        plt.close(ax.figure)
+
     x = np.arange(N_SURFACES)
+    vb = pv[:, :N_BARREL]
+    ve = pv[:, N_BARREL:]
 
     # 1. reach_by_station.png
-    fig, ax = plt.subplots(figsize=(11, 6.2))
+    fig, ax = plt.subplots(figsize=(10, 8))
     r_all = 100.0 * pv.mean(axis=0)
     r_mu = 100.0 * pv[y_trk_mu].mean(axis=0) if np.any(y_trk_mu) else np.zeros(N_SURFACES)
     w = 0.27 if has_truth else 0.36
-    ax.bar(x - w, r_all, width=w, color="#a0aec0", label=f"All tracks (n={len(pv):,})")
-    ax.bar(x, r_mu, width=w, color="#2b6cb0", label=f"Tracker Muons (n={int(y_trk_mu.sum()):,})")
+    ax.bar(x - w, r_all, width=w, color=cms_gray, alpha=0.85, label="All tracks")
+    ax.bar(x, r_mu, width=w, color=cms_blue, label="Tracker Muons")
     if has_truth:
         r_tr = 100.0 * pv[y_truth].mean(axis=0)
-        ax.bar(x + w, r_tr, width=w, color="#e43d42", label=f"Truth Muons (n={int(y_truth.sum()):,})")
-    ax.axvline(N_BARREL - 0.5, color="0.4", ls="--", lw=1.0)
+        ax.bar(x + w, r_tr, width=w, color=cms_red, label="Truth Muons")
+    ax.axvline(N_BARREL - 0.5, color="0.4", ls="--", lw=1.2)
     ax.set_xticks(x)
-    ax.set_xticklabels(SURFACE_NAMES, rotation=35, ha="right", fontsize=11)
-    ax.set_ylabel("CMSSW Reachable Fraction (prop_valid = 1) [%]", fontsize=12)
-    ax.grid(True, axis="y", alpha=0.3)
-    ax.legend(fontsize=10)
-    hep.cms.label(cms_label, ax=ax, data=data, com=com, fontsize=14)
-    fig.suptitle(f"Per-Station Reachability Target — {title}", fontsize=14, y=1.03)
-    fig.tight_layout()
-    fig.savefig(out_dir / "reach_by_station.png", dpi=150, bbox_inches="tight")
-    plt.close(fig)
+    ax.set_xticklabels(SURFACE_NAMES, rotation=35, ha="right")
+    ax.set_ylim(0, 132)
+    ax.set_ylabel("Reachable Fraction (prop_valid = 1) [%]")
+    ax.grid(True, axis="y", alpha=0.15)
+    ax.legend(loc="upper left", frameon=False, fontsize=17, title=title, title_fontsize=18)
+    _finish(ax, out_dir / "reach_by_station.png")
 
-    # 2. position_targets.png (Bending dphi + Barrel z / Endcap r)
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 5.8))
+    # 2. bending_dphi.png
+    fig, ax = plt.subplots(figsize=(10, 8))
     lo_pt = pv & (pt < 5.0)[:, None]
     hi_pt = pv & (pt >= 5.0)[:, None]
-    bins_p = np.linspace(-2.0, 2.0, 81)
-    if np.any(lo_pt):
-        ax1.hist(dphi[lo_pt], bins=bins_p, density=True, histtype="step", lw=2.0, color="#dd6b20", label=r"$p_T < 5$ GeV")
-    if np.any(hi_pt):
-        ax1.hist(dphi[hi_pt], bins=bins_p, density=True, histtype="step", lw=2.0, color="#2b6cb0", label=r"$p_T \geq 5$ GeV")
-    ax1.set_yscale("log")
-    ax1.set_xlabel(r"Magnetic Bending Angle $\Delta\phi = \phi_{\mathrm{surf}} - \phi_0$ [rad]", fontsize=12)
-    ax1.set_ylabel("Density", fontsize=12)
-    ax1.set_title("Bending Target Distribution", fontsize=13, pad=26)
-    ax1.grid(True, which="both", alpha=0.25)
-    ax1.legend(fontsize=11)
-    hep.cms.label(cms_label, ax=ax1, data=data, com=com, fontsize=13)
+    bins_p = np.linspace(-1.8, 1.8, 73)
+    ymax = 1e-2
+    for mask_p, lbl, col in ((lo_pt, r"$p_T < 5$ GeV", cms_orange), (hi_pt, r"$p_T \geq 5$ GeV", cms_blue)):
+        if np.any(mask_p):
+            h, _ = np.histogram(dphi[mask_p], bins=bins_p, range=(-1.8, 1.8), density=True)
+            ymax = max(ymax, float(h.max()))
+            ax.stairs(h, bins_p, color=col, lw=2.5, label=lbl)
+    ax.set_yscale("log")
+    ax.set_xlim(-1.8, 1.8)
+    ax.set_ylim(ymax * 1e-4, ymax * 35.0)
+    ax.set_xlabel(r"Magnetic Bending Angle $\Delta\phi = \phi_{\mathrm{surf}} - \phi_0$ [rad]")
+    ax.set_ylabel("Normalized")
+    ax.grid(alpha=0.15)
+    ax.legend(loc="upper right", frameon=False, fontsize=17, title=title, title_fontsize=18)
+    _finish(ax, out_dir / "bending_dphi.png")
 
-    vb = pv[:, :N_BARREL]
-    ve = pv[:, N_BARREL:]
+    # 3a. barrel_z.png (separate clean axis!)
     if np.any(vb):
-        ax2.hist(coord2[:, :N_BARREL][vb] * BARREL_Z_SCALE, bins=80, range=(-750, 750), density=True,
-                 histtype="step", lw=2.0, color="#2b6cb0", label=r"Barrel $z$ [cm] (scale=650)")
-    if np.any(ve):
-        ax2.hist(coord2[:, N_BARREL:][ve] * ENDCAP_R_SCALE, bins=80, range=(-750, 750), density=True,
-                 histtype="step", lw=2.0, color="#2f855a", label=r"Endcap $r$ [cm] (scale=400)")
-    ax2.axvline(-650, color="#2b6cb0", ls=":", lw=1.1)
-    ax2.axvline(650, color="#2b6cb0", ls=":", lw=1.1)
-    ax2.axvline(400, color="#2f855a", ls=":", lw=1.1)
-    ax2.set_xlabel("Non-bending Coordinate [cm]", fontsize=12)
-    ax2.set_ylabel("Density", fontsize=12)
-    ax2.set_title("Non-bending Position Target (Barrel z vs Endcap r)", fontsize=13, pad=26)
-    ax2.grid(True, alpha=0.25)
-    ax2.legend(fontsize=10)
-    fig.suptitle(f"Propagator Position Targets — {title}", fontsize=15, y=1.04)
-    fig.tight_layout()
-    fig.savefig(out_dir / "position_targets.png", dpi=150, bbox_inches="tight")
-    plt.close(fig)
+        fig, ax = plt.subplots(figsize=(10, 8))
+        bins_z = np.linspace(-750, 750, 61)
+        h, _ = np.histogram(coord2[:, :N_BARREL][vb] * BARREL_Z_SCALE, bins=bins_z, density=True)
+        ax.stairs(h, bins_z, color=cms_blue, lw=2.5, label="Barrel (MB1–MB4)")
+        ax.axvline(-650, color="0.4", ls=":", lw=1.3, label=r"Norm. scale ($\pm 650$ cm)")
+        ax.axvline(650, color="0.4", ls=":", lw=1.3)
+        ax.set_xlim(-750, 750)
+        ax.set_ylim(0, float(h.max()) * 1.45)
+        ax.set_xlabel("Propagated Barrel z [cm]")
+        ax.set_ylabel("Normalized")
+        ax.grid(alpha=0.15)
+        ax.legend(loc="upper center", frameon=False, fontsize=17, title=title, title_fontsize=18)
+        _finish(ax, out_dir / "barrel_z.png")
 
-    # 3. direction_and_eloss.png
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 5.8))
+    # 3b. endcap_r.png (separate clean axis!)
+    if np.any(ve):
+        fig, ax = plt.subplots(figsize=(10, 8))
+        bins_r = np.linspace(0, 500, 61)
+        h, _ = np.histogram(coord2[:, N_BARREL:][ve] * ENDCAP_R_SCALE, bins=bins_r, density=True)
+        ax.stairs(h, bins_r, color=cms_green, lw=2.5, label="Endcap (ME0–ME4)")
+        ax.axvline(400, color="0.4", ls=":", lw=1.3, label="Norm. scale (400 cm)")
+        ax.set_xlim(0, 500)
+        ax.set_ylim(0, float(h.max()) * 1.40)
+        ax.set_xlabel("Propagated Endcap r [cm]")
+        ax.set_ylabel("Normalized")
+        ax.grid(alpha=0.15)
+        ax.legend(loc="upper right", frameon=False, fontsize=17, title=title, title_fontsize=18)
+        _finish(ax, out_dir / "endcap_r.png")
+
+    # 4. direction_local.png
+    fig, ax = plt.subplots(figsize=(10, 8))
     bins_u = np.linspace(-1.0, 1.0, 81)
+    ymax = 1e-2
     if np.any(pv):
-        ax1.hist(u_r[pv], bins=bins_u, density=True, histtype="step", lw=2.0, color="#2b6cb0", label=r"$u_r$ (radial)")
-        ax1.hist(u_phi[pv], bins=bins_u, density=True, histtype="step", lw=2.0, color="#dd6b20", label=r"$u_\phi$ (azimuthal)")
-        ax1.hist(u_z[pv], bins=bins_u, density=True, histtype="step", lw=2.0, color="#2f855a", label=r"$u_z$ (longitudinal)")
-    ax1.set_yscale("log")
-    ax1.set_xlabel("Local Unit Direction Component", fontsize=12)
-    ax1.set_ylabel("Density", fontsize=12)
-    ax1.set_title("Surface Momentum Direction Targets", fontsize=13, pad=26)
-    ax1.grid(True, which="both", alpha=0.25)
-    ax1.legend(fontsize=10)
-    hep.cms.label(cms_label, ax=ax1, data=data, com=com, fontsize=13)
+        for arr_u, lbl, col in (
+            (u_r[pv], r"$u_r$ (radial)", cms_blue),
+            (u_phi[pv], r"$u_\phi$ (azimuthal)", cms_orange),
+            (u_z[pv], r"$u_z$ (longitudinal)", cms_green),
+        ):
+            h, _ = np.histogram(arr_u, bins=bins_u, density=True)
+            ymax = max(ymax, float(h.max()))
+            ax.stairs(h, bins_u, color=col, lw=2.5, label=lbl)
+    ax.set_yscale("log")
+    ax.set_xlim(-1.0, 1.0)
+    ax.set_ylim(ymax * 1e-4, ymax * 40.0)
+    ax.set_xlabel("Local Surface Direction Component")
+    ax.set_ylabel("Normalized")
+    ax.grid(alpha=0.15)
+    ax.legend(loc="upper center", frameon=False, fontsize=17, title=title, title_fontsize=18)
+    _finish(ax, out_dir / "direction_local.png")
 
-    bins_e = np.linspace(-3.5, 0.3, 81)
+    # 5. energy_loss.png
+    fig, ax = plt.subplots(figsize=(10, 8))
+    bins_e = np.linspace(-3.0, 0.25, 66)
+    ymax = 1e-2
+    for mask_e, lbl, col in (
+        (vb, "Barrel (MB1–MB4)", cms_blue),
+        (ve, "Endcap (ME0–ME4)", cms_green),
+    ):
+        if np.any(mask_e):
+            sub_e = eloss[:, :N_BARREL][mask_e] if mask_e is vb else eloss[:, N_BARREL:][mask_e]
+            h, _ = np.histogram(sub_e, bins=bins_e, range=(-3.0, 0.25), density=True)
+            ymax = max(ymax, float(h.max()))
+            ax.stairs(h, bins_e, color=col, lw=2.5, label=lbl)
+    ax.set_yscale("log")
+    ax.set_xlim(-3.0, 0.25)
+    ax.set_ylim(ymax * 1e-4, ymax * 35.0)
+    ax.set_xlabel(r"Energy Loss $\log(p_{\mathrm{surf}} / p_0)$")
+    ax.set_ylabel("Normalized")
+    ax.grid(alpha=0.15)
+    ax.legend(loc="upper left", frameon=False, fontsize=17, title=title, title_fontsize=18)
+    _finish(ax, out_dir / "energy_loss.png")
+
+    # 6. uncertainty_err.png
+    fig, ax = plt.subplots(figsize=(10, 8))
+    bins_err = np.logspace(-0.8, 2.2, 61)
+    ymax = 1e-2
+    for vals, lbl, col, ls in (
+        (err1[:, :N_BARREL][vb] if np.any(vb) else np.empty(0), r"Barrel $\sigma_1$ (bending)", cms_blue, "-"),
+        (err2[:, :N_BARREL][vb] if np.any(vb) else np.empty(0), r"Barrel $\sigma_2$ (z)", cms_blue, "--"),
+        (err1[:, N_BARREL:][ve] if np.any(ve) else np.empty(0), r"Endcap $\sigma_1$ (bending)", cms_green, "-"),
+        (err2[:, N_BARREL:][ve] if np.any(ve) else np.empty(0), r"Endcap $\sigma_2$ (r)", cms_green, "--"),
+    ):
+        if len(vals):
+            h, _ = np.histogram(vals, bins=bins_err, density=True)
+            ymax = max(ymax, float(h.max()))
+            ax.stairs(h, bins_err, color=col, lw=2.3, ls=ls, label=lbl)
+    ax.set_xscale("log")
+    ax.set_yscale("log")
+    ax.set_xlim(bins_err[0], bins_err[-1])
+    ax.set_ylim(ymax * 1e-5, ymax * 45.0)
+    ax.set_xlabel("Propagated Position Uncertainty [cm]")
+    ax.set_ylabel("Normalized")
+    ax.grid(True, which="both", alpha=0.15)
+    ax.legend(loc="upper right", frameon=False, fontsize=15, title=title, title_fontsize=17)
+    _finish(ax, out_dir / "uncertainty_err.png")
+
+    # 7. uncertainty_corr12.png
+    fig, ax = plt.subplots(figsize=(10, 8))
+    bins_c = np.linspace(-1.0, 1.0, 61)
+    ymax = 1e-2
     if np.any(vb):
-        ax2.hist(eloss[:, :N_BARREL][vb], bins=bins_e, density=True, histtype="step", lw=2.0, color="#2b6cb0", label="Barrel (MB1–MB4)")
+        h, _ = np.histogram(corr12[:, :N_BARREL][vb], bins=bins_c, density=True)
+        ymax = max(ymax, float(h.max()))
+        ax.stairs(h, bins_c, color=cms_blue, lw=2.5, label="Barrel (MB1–MB4)")
     if np.any(ve):
-        ax2.hist(eloss[:, N_BARREL:][ve], bins=bins_e, density=True, histtype="step", lw=2.0, color="#2f855a", label="Endcap (ME0–ME4)")
-    ax2.set_yscale("log")
-    ax2.set_xlabel(r"$\log(p_{\mathrm{surf}} / p_0)$", fontsize=12)
-    ax2.set_ylabel("Density", fontsize=12)
-    ax2.set_title("Energy Loss Through Iron Yoke", fontsize=13, pad=26)
-    ax2.grid(True, which="both", alpha=0.25)
-    ax2.legend(fontsize=10)
-    fig.suptitle(f"Direction & Energy Loss Targets — {title}", fontsize=15, y=1.04)
-    fig.tight_layout()
-    fig.savefig(out_dir / "direction_and_eloss.png", dpi=150, bbox_inches="tight")
-    plt.close(fig)
+        h, _ = np.histogram(corr12[:, N_BARREL:][ve], bins=bins_c, density=True)
+        ymax = max(ymax, float(h.max()))
+        ax.stairs(h, bins_c, color=cms_green, lw=2.5, label="Endcap (ME0–ME4)")
+    ax.set_xlim(-1.0, 1.0)
+    ax.set_ylim(0, ymax * 1.40)
+    ax.set_xlabel(r"Local Covariance Correlation $\rho_{12}$")
+    ax.set_ylabel("Normalized")
+    ax.grid(alpha=0.15)
+    ax.legend(loc="upper right", frameon=False, fontsize=17, title=title, title_fontsize=18)
+    _finish(ax, out_dir / "uncertainty_corr12.png")
 
-    # 4. uncertainty_targets.png
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 5.8))
-    bins_err = np.logspace(-1.0, 2.3, 70)
-    if np.any(vb):
-        ax1.hist(err1[:, :N_BARREL][vb], bins=bins_err, density=True, histtype="step", lw=2.0, color="#2b6cb0", label=r"Barrel $\sigma_1$ (bend)")
-        ax1.hist(err2[:, :N_BARREL][vb], bins=bins_err, density=True, histtype="step", lw=1.6, ls="--", color="#2b6cb0", label=r"Barrel $\sigma_2$ (z)")
-    if np.any(ve):
-        ax1.hist(err1[:, N_BARREL:][ve], bins=bins_err, density=True, histtype="step", lw=2.0, color="#2f855a", label=r"Endcap $\sigma_1$ (bend)")
-        ax1.hist(err2[:, N_BARREL:][ve], bins=bins_err, density=True, histtype="step", lw=1.6, ls="--", color="#2f855a", label=r"Endcap $\sigma_2$ (r)")
-    ax1.set_xscale("log")
-    ax1.set_yscale("log")
-    ax1.set_xlabel("CMSSW Propagated Position Uncertainty [cm]", fontsize=12)
-    ax1.set_ylabel("Density", fontsize=12)
-    ax1.set_title(r"Local Covariance Targets ($\sigma_1, \sigma_2$)", fontsize=13, pad=26)
-    ax1.grid(True, which="both", alpha=0.25)
-    ax1.legend(fontsize=9.5)
-    hep.cms.label(cms_label, ax=ax1, data=data, com=com, fontsize=13)
-
-    bins_c = np.linspace(-1.0, 1.0, 81)
-    if np.any(vb):
-        ax2.hist(corr12[:, :N_BARREL][vb], bins=bins_c, density=True, histtype="step", lw=2.0, color="#2b6cb0", label="Barrel")
-    if np.any(ve):
-        ax2.hist(corr12[:, N_BARREL:][ve], bins=bins_c, density=True, histtype="step", lw=2.0, color="#2f855a", label="Endcap")
-    ax2.set_xlabel(r"Local Correlation Coefficient $\rho_{12}$", fontsize=12)
-    ax2.set_ylabel("Density", fontsize=12)
-    ax2.set_title(r"Covariance Correlation Target ($\rho_{12}$)", fontsize=13, pad=26)
-    ax2.grid(True, alpha=0.25)
-    ax2.legend(fontsize=10)
-    fig.suptitle(f"Propagator Uncertainty Targets — {title}", fontsize=15, y=1.04)
-    fig.tight_layout()
-    fig.savefig(out_dir / "uncertainty_targets.png", dpi=150, bbox_inches="tight")
-    plt.close(fig)
-
-    # 5. oracle_seg_distance.png (Motivation plot: min_d2d Tracker Muons vs Background)
+    # 8. oracle_seg_distance.png (NO np.clip spike at right boundary!)
     if min_d2d_mu and min_d2d_bg:
         d_mu = np.concatenate(min_d2d_mu)
         d_bg = np.concatenate(min_d2d_bg)
-        fig, ax = plt.subplots(figsize=(10, 6.5))
-        bins_d = np.linspace(0.0, 150.0, 76)
-        ax.hist(np.clip(d_bg, 0.0, 150.0), bins=bins_d, density=True, histtype="stepfilled",
-                color="#cbd5e0", alpha=0.65, edgecolor="#4a5568", lw=1.2,
-                label=f"Background tracks (med={np.median(d_bg):.1f} cm)")
-        ax.hist(np.clip(d_mu, 0.0, 150.0), bins=bins_d, density=True, histtype="step",
-                color="#e43d42", lw=2.2,
-                label=f"Tracker Muons (med={np.median(d_mu):.1f} cm)")
+        fig, ax = plt.subplots(figsize=(10, 8))
+        bins_d = np.linspace(0.0, 120.0, 61)
+        h_bg, _ = np.histogram(d_bg, bins=bins_d, range=(0.0, 120.0), density=True)
+        h_mu, _ = np.histogram(d_mu, bins=bins_d, range=(0.0, 120.0), density=True)
+        ymax = max(float(h_bg.max()), float(h_mu.max()), 1e-2)
+        ax.stairs(h_bg, bins_d, fill=True, color=cms_gray, alpha=0.28, edgecolor="0.45", lw=1.5,
+                  label=f"Background (median = {np.median(d_bg):.1f} cm)")
+        ax.stairs(h_mu, bins_d, color=cms_red, lw=2.5,
+                  label=f"Tracker Muons (median = {np.median(d_mu):.1f} cm)")
         ax.set_yscale("log")
-        ax.set_xlim(0.0, 150.0)
-        ax.set_xlabel(r"Oracle CMSSW Min Track–Segment Distance $\min d_{2\mathrm{D}}$ [cm]", fontsize=12)
-        ax.set_ylabel("Density", fontsize=12)
-        ax.grid(True, which="both", alpha=0.25)
-        ax.legend(fontsize=11)
-        hep.cms.label(cms_label, ax=ax, data=data, com=com, fontsize=14)
-        fig.suptitle(f"Physics Separation via Track–Segment Geometry — {title}", fontsize=14, y=1.03)
-        fig.tight_layout()
-        fig.savefig(out_dir / "oracle_seg_distance.png", dpi=150, bbox_inches="tight")
-        plt.close(fig)
+        ax.set_xlim(0.0, 120.0)
+        ax.set_ylim(ymax * 1e-4, ymax * 35.0)
+        ax.set_xlabel(r"Min Track–Segment Distance $\min\, d_{2\mathrm{D}}$ [cm]")
+        ax.set_ylabel("Normalized")
+        ax.grid(alpha=0.15)
+        ax.legend(loc="upper right", frameon=False, fontsize=16, title=title, title_fontsize=18)
+        _finish(ax, out_dir / "oracle_seg_distance.png")
 
-    print(f"Saved 5 propagator target plots -> {out_dir}")
+    print(f"Saved CMS-style propagator target plots -> {out_dir}")

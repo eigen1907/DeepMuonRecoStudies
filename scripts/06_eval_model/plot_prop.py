@@ -1,30 +1,32 @@
 #!/usr/bin/env python3
-"""Intuitive physics evaluation plots for standalone Neural Propagator models and 3x3 grids.
+"""CMS-style single-panel physics evaluation plots for standalone Neural Propagators and 3x3 grids.
 
-Single-model layout under 06_eval_model/<dataset>/<model>/:
+Single-model layout under 06_eval_model/<dataset>/<model>/ (all single-panel 10x8 CMS style, no titles):
   ├── prop_metrics.json
   ├── 01_residuals/
-  │   ├── 00_residuals_grid.png      (2x5 dashboard of all 10 target variables)
-  │   ├── res_reach.png              (p_reach score hist: valid=1 vs valid=0)
-  │   ├── res_pos_bend.png           (Delta r*dphi [cm])
-  │   ├── res_pos_nonbend.png        (Delta z [Barrel] / Delta r [Endcap] [cm])
-  │   ├── res_dir_{ur,uphi,uz}.png   (local unit-direction residuals)
-  │   ├── res_eloss.png              (Delta log(p_surf/p0))
-  │   ├── res_err1.png / res_err2.png (log(pred_err / true_err))
-  │   └── res_corr12.png             (Delta corr12)
+  │   ├── reach.png                  (p_reach score dist: CMSSW valid=1 vs valid=0)
+  │   ├── pos_bend.png               (Bending Delta(r*phi) [cm])
+  │   ├── pos_nonbend.png            (Non-bending Delta z / Delta r [cm])
+  │   ├── dir_{ur,uphi,uz}.png       (Local unit-direction residuals)
+  │   ├── eloss.png                  (Delta log(p_surf / p0))
+  │   ├── err1.png / err2.png        (log(sigma_pred / sigma_true))
+  │   └── corr12.png                 (Delta rho_12)
   ├── 02_pred_vs_true/
-  │   └── pred_vs_true_grid.png      (2x3 2D Pred-vs-True heatmaps with y=x line)
+  │   ├── dphi.png / barrel_z.png / endcap_r.png
+  │   └── eloss.png / err1.png / err2.png / corr12.png
   └── 03_detector_view/
-      ├── station_summary.png        (MB1..ME4 bending, non-bending & angular error)
-      ├── err_vs_pt_eta.png          (2D |eta|-pT error map + pT tail & >10cm fail rate)
-      └── event_display.png          (Real event x-y & z-r display: True vs Pred vs Segments)
+      ├── station_position.png       (MB1..ME4 bending & non-bending median / p95)
+      ├── station_direction.png      (MB1..ME4 angular error Delta theta [mrad])
+      ├── err_2d_pt_eta.png          (2D pT-eta median 3D error map)
+      ├── err_vs_pt.png              (pT median / p90 / p95 / p99 curves)
+      └── event_xy.png / event_zr.png (Real event transverse & longitudinal views)
 
 Grid summary layout under 06_eval_model/<dataset>/prop_grid_summary/:
   ├── prop_grid_summary.json
-  ├── prop_grid_pareto.png
-  ├── prop_grid_heatmap.png
-  ├── prop_grid_residuals.png        (Overlay of key residuals across models)
-  └── prop_grid_station_overlay.png
+  ├── pareto_error.png / pareto_topk.png
+  ├── heatmap_med_cm.png / heatmap_p95_cm.png / heatmap_cpu_ms.png
+  ├── overlay_pos_bend.png / overlay_pos_nonbend.png / overlay_ang.png
+  └── overlay_stations.png
 """
 
 from __future__ import annotations
@@ -68,22 +70,36 @@ from studies.propagator.physics import (
 
 plt.style.use(hep.style.CMS)
 
+# Official CMS-friendly palette matching eval_dataset.py & eval_model.py
+CMS_BLUE = "#5790fc"
+CMS_RED = "#e42536"
+CMS_ORANGE = "#f89c20"
+CMS_PURPLE = "#964a8b"
+CMS_GREEN = "#2f855a"
+CMS_GRAY = "#9c9ca1"
 
+# (key, x-axis label, filename, (lo, hi)) — tight, physics-scaled ranges with ZERO np.clip spikes
 RES_SPECS: list[tuple[str, str, str, tuple[float, float]]] = [
-    ("pos_bend", r"Bending $\Delta(r\phi)$ [cm]", "res_pos_bend.png", (-15.0, 15.0)),
-    ("pos_nonbend", r"Non-bend $\Delta z$(B) / $\Delta r$(E) [cm]", "res_pos_nonbend.png", (-15.0, 15.0)),
-    ("dir_ur", r"Direction $\Delta u_r$", "res_dir_ur.png", (-0.15, 0.15)),
-    ("dir_uphi", r"Direction $\Delta u_\phi$", "res_dir_uphi.png", (-0.15, 0.15)),
-    ("dir_uz", r"Direction $\Delta u_z$", "res_dir_uz.png", (-0.15, 0.15)),
-    ("eloss", r"Energy Loss $\Delta \log(p_{\mathrm{surf}}/p_0)$", "res_eloss.png", (-0.4, 0.4)),
-    ("err1", r"Bending Error $\log(\sigma_{1,\mathrm{pred}}/\sigma_{1,\mathrm{true}})$", "res_err1.png", (-0.5, 0.5)),
-    ("err2", r"Non-bend Error $\log(\sigma_{2,\mathrm{pred}}/\sigma_{2,\mathrm{true}})$", "res_err2.png", (-0.5, 0.5)),
-    ("corr12", r"Correlation $\Delta \rho_{12}$", "res_corr12.png", (-0.5, 0.5)),
+    ("pos_bend", r"Bending Residual $\Delta(r\phi)$ [cm]", "pos_bend.png", (-5.0, 5.0)),
+    ("pos_nonbend", r"Non-bending $\Delta z$ (B) / $\Delta r$ (E) [cm]", "pos_nonbend.png", (-6.0, 6.0)),
+    ("dir_ur", r"Direction Residual $\Delta u_r$", "dir_ur.png", (-0.06, 0.06)),
+    ("dir_uphi", r"Direction Residual $\Delta u_\phi$", "dir_uphi.png", (-0.06, 0.06)),
+    ("dir_uz", r"Direction Residual $\Delta u_z$", "dir_uz.png", (-0.03, 0.03)),
+    ("eloss", r"Energy Loss $\Delta \log(p_{\mathrm{surf}}/p_0)$", "eloss.png", (-0.15, 0.15)),
+    ("err1", r"Bending $\log(\sigma_{1,\mathrm{pred}}/\sigma_{1,\mathrm{true}})$", "err1.png", (-0.35, 0.35)),
+    ("err2", r"Non-bending $\log(\sigma_{2,\mathrm{pred}}/\sigma_{2,\mathrm{true}})$", "err2.png", (-0.30, 0.30)),
+    ("corr12", r"Correlation Residual $\Delta \rho_{12}$", "corr12.png", (-0.25, 0.25)),
 ]
 
 
+def _save_cms(ax, path: Path, com: float, cms_label: str, data: bool = False) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    hep.cms.label(cms_label, ax=ax, data=data, com=com, fontsize=24)
+    ax.figure.savefig(path, dpi=150, bbox_inches="tight")
+    plt.close(ax.figure)
+
+
 def _benchmark_cpu_1thread(model: torch.nn.Module, n_tracks: int = 1350) -> float:
-    """Measure 1-thread PyTorch CPU latency [ms/evt] for a typical PU200 event."""
     prev_threads = torch.get_num_threads()
     torch.set_num_threads(1)
     try:
@@ -147,25 +163,20 @@ def evaluate_single_propagator(
 
     rng = np.random.default_rng(42)
 
-    # 10-variable residual accumulators (full Truth mu + subsampled All tracks)
     res_mu: dict[str, list[np.ndarray]] = {k: [] for k, _, _, _ in RES_SPECS}
     res_all: dict[str, list[np.ndarray]] = {k: [] for k, _, _, _ in RES_SPECS}
-    reach_valid_mu: list[np.ndarray] = []
-    reach_invalid_mu: list[np.ndarray] = []
     reach_valid_all: list[np.ndarray] = []
     reach_invalid_all: list[np.ndarray] = []
 
-    # Pred-vs-True 2D sample accumulators (subsampled up to ~300k surface points)
-    pvt_keys = ("dphi", "coord2_cm", "eloss", "log10_err1", "log10_err2", "corr12")
+    pvt_keys = ("dphi", "barrel_z", "endcap_r", "eloss", "log10_err1", "log10_err2", "corr12")
     pvt_true: dict[str, list[np.ndarray]] = {k: [] for k in pvt_keys}
     pvt_pred: dict[str, list[np.ndarray]] = {k: [] for k in pvt_keys}
 
-    # Per-station accumulators
     bend_st_mu: list[list[np.ndarray]] = [[] for _ in range(N_SURFACES)]
     nonb_st_mu: list[list[np.ndarray]] = [[] for _ in range(N_SURFACES)]
     dist_st_mu: list[list[np.ndarray]] = [[] for _ in range(N_SURFACES)]
     ang_st_mu: list[list[np.ndarray]] = [[] for _ in range(N_SURFACES)]
-    ang_all_list: list[np.ndarray] = []
+    ang_mu_all_list: list[np.ndarray] = []
 
     gate_valid_mu = 0
     gate_cut_mu = 0
@@ -302,38 +313,30 @@ def evaluate_single_propagator(
             p_reach_np = pred_g["p_reach"].cpu().numpy()
             valid_np = raw_np["prop_valid"]
 
-            # Collect 10-variable residuals (Truth mu full; All tracks subsampled to ~40k/chunk)
             vm_surf = valid_np & y_truth[:, None]
             if np.any(vm_surf):
                 for k in res_map:
                     res_mu[k].append(res_map[k][vm_surf])
-                ang_all_list.append(ang_mrad[vm_surf])
-            reach_valid_mu.append(p_reach_np[valid_np & y_truth[:, None]])
-            reach_invalid_mu.append(p_reach_np[(~valid_np) & y_truth[:, None]])
+                ang_mu_all_list.append(ang_mrad[vm_surf])
 
-            valid_flat_idx = np.flatnonzero(valid_np.ravel())
-            if len(valid_flat_idx) > 0:
-                take = valid_flat_idx if len(valid_flat_idx) <= 40000 else rng.choice(valid_flat_idx, size=40000, replace=False)
+            valid_flat = np.flatnonzero(valid_np.ravel())
+            if len(valid_flat):
+                take = valid_flat if len(valid_flat) <= 50000 else rng.choice(valid_flat, size=50000, replace=False)
                 for k in res_map:
                     res_all[k].append(res_map[k].ravel()[take])
                 reach_valid_all.append(p_reach_np.ravel()[take])
-            inv_flat_idx = np.flatnonzero((~valid_np).ravel())
-            if len(inv_flat_idx) > 0:
-                take_i = inv_flat_idx if len(inv_flat_idx) <= 40000 else rng.choice(inv_flat_idx, size=40000, replace=False)
+            inv_flat = np.flatnonzero((~valid_np).ravel())
+            if len(inv_flat):
+                take_i = inv_flat if len(inv_flat) <= 50000 else rng.choice(inv_flat, size=50000, replace=False)
                 reach_invalid_all.append(p_reach_np.ravel()[take_i])
 
-            # Pred-vs-True 2D samples (first ~3 chunks, ~30k valid points/chunk)
-            if ev0 < 1500 and len(valid_flat_idx) > 0:
-                take_p = valid_flat_idx if len(valid_flat_idx) <= 30000 else rng.choice(valid_flat_idx, size=30000, replace=False)
-                dphi_t = torch.atan2(tgt_g["sin_dphi"], tgt_g["cos_dphi"]).cpu().numpy().ravel()[take_p]
-                dphi_p = torch.atan2(pred_g["sin_dphi"], pred_g["cos_dphi"]).cpu().numpy().ravel()[take_p]
-                c2_scale = np.concatenate([np.full((1, N_BARREL), BARREL_Z_SCALE), np.full((1, N_SURFACES - N_BARREL), ENDCAP_R_SCALE)], axis=-1)
-                c2_t = (tgt_g["coord2"].cpu().numpy() * c2_scale).ravel()[take_p]
-                c2_p = (pred_g["coord2"].cpu().numpy() * c2_scale).ravel()[take_p]
-                pvt_true["dphi"].append(dphi_t)
-                pvt_pred["dphi"].append(dphi_p)
-                pvt_true["coord2_cm"].append(c2_t)
-                pvt_pred["coord2_cm"].append(c2_p)
+            # Pred-vs-True 2D samples (separate Barrel z & Endcap r!)
+            if ev0 < 1500 and len(valid_flat):
+                take_p = valid_flat if len(valid_flat) <= 40000 else rng.choice(valid_flat, size=40000, replace=False)
+                dphi_t = torch.atan2(tgt_g["sin_dphi"], tgt_g["cos_dphi"]).cpu().numpy()
+                dphi_p = torch.atan2(pred_g["sin_dphi"], pred_g["cos_dphi"]).cpu().numpy()
+                pvt_true["dphi"].append(dphi_t.ravel()[take_p])
+                pvt_pred["dphi"].append(dphi_p.ravel()[take_p])
                 pvt_true["eloss"].append(tgt_g["log_p_ratio"].cpu().numpy().ravel()[take_p])
                 pvt_pred["eloss"].append(pred_g["log_p_ratio"].cpu().numpy().ravel()[take_p])
                 ln10 = math.log(10.0)
@@ -344,7 +347,22 @@ def evaluate_single_propagator(
                 pvt_true["corr12"].append(tgt_g["corr12"].cpu().numpy().ravel()[take_p])
                 pvt_pred["corr12"].append(pred_g["corr12"].cpu().numpy().ravel()[take_p])
 
-            # Per-station Truth mu breakdown
+                vb = valid_np[:, :N_BARREL]
+                if np.any(vb):
+                    c2_b_t = (tgt_g["coord2"][:, :N_BARREL].cpu().numpy() * BARREL_Z_SCALE)[vb]
+                    c2_b_p = (pred_g["coord2"][:, :N_BARREL].cpu().numpy() * BARREL_Z_SCALE)[vb]
+                    pvt_true["barrel_z"].append(c2_b_t)
+                    pvt_pred["barrel_z"].append(c2_b_p)
+                ve = valid_np[:, N_BARREL:]
+                if np.any(ve):
+                    c2_e_t = (tgt_g["coord2"][:, N_BARREL:].cpu().numpy() * ENDCAP_R_SCALE)[ve]
+                    c2_e_p = (pred_g["coord2"][:, N_BARREL:].cpu().numpy() * ENDCAP_R_SCALE)[ve]
+                    if len(c2_e_t) > 40000:
+                        sel_e = rng.choice(len(c2_e_t), size=40000, replace=False)
+                        c2_e_t, c2_e_p = c2_e_t[sel_e], c2_e_p[sel_e]
+                    pvt_true["endcap_r"].append(c2_e_t)
+                    pvt_pred["endcap_r"].append(c2_e_p)
+
             for s in range(N_SURFACES):
                 vm = valid_np[:, s] & y_truth
                 if np.any(vm):
@@ -358,7 +376,6 @@ def evaluate_single_propagator(
             mono_viol_b += int(np.count_nonzero((np.diff(p_reach_np[:, :N_BARREL], axis=1) > 1e-4).any(axis=1)))
             mono_viol_e += int(np.count_nonzero((np.diff(p_reach_np[:, N_BARREL:], axis=1) > 1e-4).any(axis=1)))
 
-            # Kinematics 2D & pT tails
             pt_np = np.hypot(trk7_np[:, 0], trk7_np[:, 1])
             abs_eta_np = np.abs(np.arcsinh(trk7_np[:, 2] / np.maximum(pt_np, 1e-6)))
             ov_mask = valid_np & ((abs_eta_np >= 0.8) & (abs_eta_np <= 1.6))[:, None]
@@ -386,7 +403,6 @@ def evaluate_single_propagator(
                     if np.any(m):
                         pt_err_mu[bi].append(trk_med[mu_ok][m])
 
-            # Load segments for chunk (used for event display + TopK-2D proxy)
             def _load_seg_np(pref: str, offs: np.ndarray):
                 a, b = int(offs[ev0]), int(offs[ev1])
                 if b <= a:
@@ -399,7 +415,6 @@ def evaluate_single_propagator(
             csc_p_np, csc_d_np = _load_seg_np("csc_seg", co)
             gem_p_np, gem_d_np = _load_seg_np("gem_seg", go)
 
-            # Pick 1 visually informative event (both Barrel & Endcap truth muons + DT/CSC segments)
             if ev0 == 0:
                 pred_x_np = pred_g["x"].cpu().numpy()
                 pred_y_np = pred_g["y"].cpu().numpy()
@@ -425,7 +440,6 @@ def evaluate_single_propagator(
                             "valid": v_mt,
                             "true_xyz": np.stack([raw_np["prop_x"][ta:tb][mt], raw_np["prop_y"][ta:tb][mt], raw_np["prop_z"][ta:tb][mt]], axis=-1),
                             "pred_xyz": np.stack([pred_x_np[ta:tb][mt], pred_y_np[ta:tb][mt], pred_z_np[ta:tb][mt]], axis=-1),
-                            "p_reach": p_reach_np[ta:tb][mt],
                             "dt_pos": dt_p_np[da:db],
                             "csc_pos": csc_p_np[ca:cb],
                             "gem_pos": gem_p_np[ga:gb],
@@ -470,7 +484,7 @@ def evaluate_single_propagator(
     nonb_st_c = [_cat(x) for x in nonb_st_mu]
     dist_st_c = [_cat(x) for x in dist_st_mu]
     ang_st_c = [_cat(x) for x in ang_st_mu]
-    ang_mu_all = _cat(ang_all_list)
+    ang_mu_all = _cat(ang_mu_all_list)
     pt_err_c = [_cat(x) for x in pt_err_mu]
 
     err_2d = np.full((len(eta_edges_2d) - 1, len(pt_edges_2d) - 1), np.nan, dtype=np.float32)
@@ -483,15 +497,15 @@ def evaluate_single_propagator(
     all_ov = _cat(overlap_errs)
     topk_stats = _fast_auroc_and_tnr(np.concatenate(topk_y), np.concatenate(topk_s)) if topk_y else {}
 
-    # Compact residual histograms saved in prop_metrics.json for instant grid overlays
     def _hist_payload(a: np.ndarray, lo: float, hi: float, nbins: int = 80) -> dict:
-        if len(a) == 0:
+        in_rng = a[(a >= lo) & (a <= hi)]
+        if len(in_rng) == 0:
             return {"lo": lo, "hi": hi, "density": []}
-        h, _ = np.histogram(np.clip(a, lo, hi), bins=nbins, range=(lo, hi), density=True)
+        h, _ = np.histogram(in_rng, bins=nbins, range=(lo, hi), density=True)
         return {"lo": lo, "hi": hi, "density": [round(float(v), 6) for v in h]}
 
     residual_summary = {}
-    for k, _, _, (lo, hi) in RES_SPECS:
+    for k, _, _, _ in RES_SPECS:
         a = res_mu_c[k]
         residual_summary[k] = {
             "mean": round(float(np.mean(a)), 5) if len(a) else None,
@@ -532,9 +546,9 @@ def evaluate_single_propagator(
         "topk_2d": topk_stats,
         "residuals_truth_mu": residual_summary,
         "overlay_hists": {
-            "pos_bend": _hist_payload(res_mu_c["pos_bend"], -10.0, 10.0, 80),
-            "pos_nonbend": _hist_payload(res_mu_c["pos_nonbend"], -10.0, 10.0, 80),
-            "ang_mrad": _hist_payload(ang_mu_all, 0.0, 40.0, 80),
+            "pos_bend": _hist_payload(res_mu_c["pos_bend"], -5.0, 5.0, 80),
+            "pos_nonbend": _hist_payload(res_mu_c["pos_nonbend"], -6.0, 6.0, 80),
+            "ang_mrad": _hist_payload(ang_mu_all, 0.0, 35.0, 70),
         },
         "per_station": per_station,
     }
@@ -542,8 +556,6 @@ def evaluate_single_propagator(
     arrays = {
         "res_mu": res_mu_c,
         "res_all": res_all_c,
-        "reach_v_mu": _cat(reach_valid_mu),
-        "reach_i_mu": _cat(reach_invalid_mu),
         "reach_v_all": _cat(reach_valid_all),
         "reach_i_all": _cat(reach_invalid_all),
         "pvt_true": pvt_t_c,
@@ -561,47 +573,13 @@ def evaluate_single_propagator(
     return metrics, arrays
 
 
-def _draw_residual_panel(ax, a_all: np.ndarray, a_mu: np.ndarray, xlabel: str, lo: float, hi: float, compact: bool = False) -> None:
-    bins = np.linspace(lo, hi, 81)
-    if len(a_all):
-        ax.hist(np.clip(a_all, lo, hi), bins=bins, density=True, histtype="stepfilled",
-                color="#cbd5e0", alpha=0.65, edgecolor="#718096", lw=1.0,
-                label=rf"All ($\sigma_{{68}}={_iqr_sigma(a_all):.3g}$)")
-    if len(a_mu):
-        ax.hist(np.clip(a_mu, lo, hi), bins=bins, density=True, histtype="step",
-                color="#2b6cb0", lw=2.0,
-                label=(rf"Truth $\mu$ ($\mu={np.mean(a_mu):+.2g}$, $\sigma_{{68}}={_iqr_sigma(a_mu):.3g}$, "
-                       rf"p95={np.quantile(np.abs(a_mu), 0.95):.3g})"))
-    ax.axvline(0.0, color="k", ls="--", lw=1.0, alpha=0.7)
-    ax.set_yscale("log")
-    ax.set_xlim(lo, hi)
-    ax.set_xlabel(xlabel, fontsize=10 if compact else 13)
-    ax.set_ylabel("Density", fontsize=10 if compact else 13)
-    ax.grid(True, which="both", alpha=0.22)
-    ax.legend(fontsize=7.5 if compact else 11, loc="upper right", frameon=True, framealpha=0.9)
-
-
-def _draw_reach_panel(ax, v_all: np.ndarray, i_all: np.ndarray, gate_loss_pct: float, compact: bool = False) -> None:
-    bins = np.linspace(0.0, 1.0, 51)
-    if len(v_all):
-        ax.hist(v_all, bins=bins, density=True, histtype="step", color="#2b6cb0", lw=2.0, label="CMSSW valid = 1")
-    if len(i_all):
-        ax.hist(i_all, bins=bins, density=True, histtype="step", color="#e53e3e", lw=2.0, label="CMSSW valid = 0")
-    ax.axvline(0.005, color="k", ls=":", lw=1.4, label=rf"Gate 0.005 ($\mu$ loss={gate_loss_pct:.3f}%)")
-    ax.set_yscale("log")
-    ax.set_xlim(0.0, 1.0)
-    ax.set_xlabel(r"Predicted $p_{\mathrm{reach}}$", fontsize=10 if compact else 13)
-    ax.set_ylabel("Density", fontsize=10 if compact else 13)
-    ax.grid(True, which="both", alpha=0.22)
-    ax.legend(fontsize=7.5 if compact else 11, loc="upper center", frameon=True, framealpha=0.9)
-
-
 def plot_single_propagator(
     metrics: dict,
     arr: dict,
     out_dir: Path,
     run_label: str,
     com: float = 14.0,
+    sample_label: str = r"$\mu^+\mu^- + 200\,\mathrm{PU}$",
     cms_label: str = "Private Work",
 ) -> None:
     res_dir = out_dir / "01_residuals"
@@ -611,219 +589,245 @@ def plot_single_propagator(
         d.mkdir(parents=True, exist_ok=True)
 
     # =========================================================================
-    # 01_residuals: 10-variable overview grid (2x5) + 10 individual histograms
+    # 01_residuals: 10 clean single-panel (10, 8) CMS histograms — ZERO titles
     # =========================================================================
-    fig, axes = plt.subplots(2, 5, figsize=(23, 8.8))
-    _draw_reach_panel(axes[0, 0], arr["reach_v_all"], arr["reach_i_all"], metrics["gate_p005_truth_mu_loss_pct"], compact=True)
-    axes[0, 0].set_title(r"1. Reachability ($p_{\mathrm{reach}}$)", fontsize=11)
-    for idx, (k, xlabel, _, (lo, hi)) in enumerate(RES_SPECS, start=1):
-        ax = axes[idx // 5, idx % 5]
-        _draw_residual_panel(ax, arr["res_all"][k], arr["res_mu"][k], xlabel, lo, hi, compact=True)
-        ax.set_title(f"{idx + 1}. {k}", fontsize=11)
-    fig.suptitle(f"10 Target Variable Residuals (Pred - CMSSW True) — {run_label}", fontsize=16, y=1.01)
-    fig.tight_layout()
-    fig.savefig(res_dir / "00_residuals_grid.png", dpi=150, bbox_inches="tight")
-    plt.close(fig)
+    # 1. Reachability score distribution
+    fig, ax = plt.subplots(figsize=(10, 8))
+    bins_r = np.linspace(0.0, 1.0, 51)
+    ymax = 1.0
+    for vals, label, col in (
+        (arr["reach_v_all"], "CMSSW reachable (valid = 1)", CMS_BLUE),
+        (arr["reach_i_all"], "CMSSW unreachable (valid = 0)", CMS_RED),
+    ):
+        if len(vals):
+            h, _ = np.histogram(vals, bins=bins_r, density=True)
+            ymax = max(ymax, float(h.max()))
+            ax.stairs(h, bins_r, color=col, lw=2.5, label=label)
+    ax.axvline(0.005, color="0.3", ls="--", lw=1.6,
+               label=rf"Gate $p > 0.005$ (Truth $\mu$ loss = {metrics['gate_p005_truth_mu_loss_pct']:.3f}%)")
+    ax.set_yscale("log")
+    ax.set_xlim(0.0, 1.0)
+    ax.set_ylim(1e-4, ymax * 60.0)
+    ax.set_xlabel(r"Predicted Reachability $p_{\mathrm{reach}}$")
+    ax.set_ylabel("Normalized")
+    ax.grid(alpha=0.15)
+    ax.legend(loc="upper center", frameon=False, fontsize=16, title=f"{sample_label}  ({run_label})", title_fontsize=16)
+    _save_cms(ax, res_dir / "reach.png", com, cms_label)
 
-    # Individual reachability score plot
-    fig, ax = plt.subplots(figsize=(9, 6.5))
-    _draw_reach_panel(ax, arr["reach_v_all"], arr["reach_i_all"], metrics["gate_p005_truth_mu_loss_pct"], compact=False)
-    hep.cms.label(cms_label, ax=ax, data=False, com=com, fontsize=14)
-    fig.suptitle(f"Reachability Score Distribution — {run_label}", fontsize=14, y=1.03)
-    fig.tight_layout()
-    fig.savefig(res_dir / "res_reach.png", dpi=150, bbox_inches="tight")
-    plt.close(fig)
-
-    # 9 continuous variable residual histograms
+    # 2..10. Nine continuous variable residuals (NO np.clip spikes, generous top headroom!)
     for k, xlabel, fname, (lo, hi) in RES_SPECS:
-        fig, ax = plt.subplots(figsize=(9, 6.5))
-        _draw_residual_panel(ax, arr["res_all"][k], arr["res_mu"][k], xlabel, lo, hi, compact=False)
-        hep.cms.label(cms_label, ax=ax, data=False, com=com, fontsize=14)
-        fig.suptitle(f"Residual (Pred - True): {k} — {run_label}", fontsize=14, y=1.03)
-        fig.tight_layout()
-        fig.savefig(res_dir / fname, dpi=150, bbox_inches="tight")
-        plt.close(fig)
+        fig, ax = plt.subplots(figsize=(10, 8))
+        bins = np.linspace(lo, hi, 81)
+        a_all, a_mu = arr["res_all"][k], arr["res_mu"][k]
+        ymax = 1e-2
+        ymin = 1e-4
+        if len(a_all):
+            h_all, _ = np.histogram(a_all, bins=bins, range=(lo, hi), density=True)
+            if h_all.max() > 0:
+                ymax = max(ymax, float(h_all.max()))
+                pos_vals = h_all[h_all > 0]
+                ymin = min(ymin, float(pos_vals.min()) * 0.5)
+            ax.stairs(h_all, bins, fill=True, color=CMS_GRAY, alpha=0.28, edgecolor="0.45", lw=1.4,
+                      label=rf"All tracks ($\sigma_{{68}} = {_iqr_sigma(a_all):.3g}$)")
+        if len(a_mu):
+            h_mu, _ = np.histogram(a_mu, bins=bins, range=(lo, hi), density=True)
+            if h_mu.max() > 0:
+                ymax = max(ymax, float(h_mu.max()))
+            ax.stairs(
+                h_mu, bins, color=CMS_RED, lw=2.5,
+                label=(rf"Truth $\mu$ ($\mu={np.mean(a_mu):+.2g}$, $\sigma_{{68}}={_iqr_sigma(a_mu):.3g}$, "
+                       rf"p95 = {np.quantile(np.abs(a_mu), 0.95):.3g})"),
+            )
+        ax.axvline(0.0, color="0.3", ls=":", lw=1.4)
+        ax.set_yscale("log")
+        ax.set_xlim(lo, hi)
+        ax.set_ylim(max(ymin, ymax * 1e-4), ymax * 45.0)
+        ax.set_xlabel(xlabel)
+        ax.set_ylabel("Normalized")
+        ax.grid(alpha=0.15)
+        ax.legend(loc="upper left", frameon=False, fontsize=15, title=f"{sample_label}  ({run_label})", title_fontsize=15)
+        _save_cms(ax, res_dir / fname, com, cms_label)
 
     # =========================================================================
-    # 02_pred_vs_true: 2x3 Pred vs True 2D density heatmaps (with y=x diagonal)
+    # 02_pred_vs_true: Clean single-panel (10, 8) 2D correlation plots
     # =========================================================================
-    pvt_panels = [
-        ("dphi", r"Bending Angle $\Delta\phi$ [rad]", (-1.8, 1.8)),
-        ("coord2_cm", r"Non-bend $z$ (B) / $r$ (E) [cm]", (-700.0, 700.0)),
-        ("eloss", r"Energy Loss $\log(p_{\mathrm{surf}}/p_0)$", (-2.5, 0.2)),
-        ("log10_err1", r"Bending $\log_{10}(\sigma_1\ [\mathrm{cm}])$", (-0.5, 2.0)),
-        ("log10_err2", r"Non-bend $\log_{10}(\sigma_2\ [\mathrm{cm}])$", (-0.5, 2.0)),
-        ("corr12", r"Covariance Correlation $\rho_{12}$", (-1.0, 1.0)),
+    pvt_specs = [
+        ("dphi", r"$\Delta\phi$ [rad]", "dphi.png", (-1.6, 1.6)),
+        ("barrel_z", r"Barrel $z$ [cm]", "barrel_z.png", (-720.0, 720.0)),
+        ("endcap_r", r"Endcap $r$ [cm]", "endcap_r.png", (20.0, 500.0)),
+        ("eloss", r"$\log(p_{\mathrm{surf}}/p_0)$", "eloss.png", (-2.5, 0.2)),
+        ("log10_err1", r"$\log_{10}(\sigma_1\ [\mathrm{cm}])$", "err1.png", (-0.4, 2.0)),
+        ("log10_err2", r"$\log_{10}(\sigma_2\ [\mathrm{cm}])$", "err2.png", (-0.4, 2.0)),
+        ("corr12", r"$\rho_{12}$", "corr12.png", (-1.0, 1.0)),
     ]
-    fig, axes = plt.subplots(2, 3, figsize=(17, 10.5))
-    for ax, (k, label, (lo, hi)) in zip(axes.flat, pvt_panels):
+    for k, label, fname, (lo, hi) in pvt_specs:
         t_v, p_v = arr["pvt_true"][k], arr["pvt_pred"][k]
-        if len(t_v):
-            ax.hist2d(t_v, p_v, bins=80, range=[[lo, hi], [lo, hi]], norm=LogNorm(), cmap="viridis")
-        ax.plot([lo, hi], [lo, hi], "r--", lw=1.4, alpha=0.85, label="y = x")
+        if len(t_v) == 0:
+            continue
+        fig, ax = plt.subplots(figsize=(10, 8))
+        _, _, _, im = ax.hist2d(t_v, p_v, bins=85, range=[[lo, hi], [lo, hi]], norm=LogNorm(), cmap="viridis")
+        ax.plot([lo, hi], [lo, hi], color=CMS_RED, ls="--", lw=1.8, alpha=0.9, label="y = x")
         ax.set_xlim(lo, hi)
         ax.set_ylim(lo, hi)
-        ax.set_xlabel(f"CMSSW True — {label}", fontsize=11)
-        ax.set_ylabel("Neural Pred", fontsize=11)
-        ax.set_title(label, fontsize=12)
-        ax.grid(True, alpha=0.25)
-    fig.suptitle(f"Pred vs CMSSW True Correlation — {run_label}", fontsize=15, y=1.01)
-    fig.tight_layout()
-    fig.savefig(pvt_dir / "pred_vs_true_grid.png", dpi=150, bbox_inches="tight")
-    plt.close(fig)
+        ax.set_xlabel(f"CMSSW True {label}")
+        ax.set_ylabel(f"Neural Pred {label}")
+        ax.grid(alpha=0.15)
+        r_corr = float(np.corrcoef(t_v, p_v)[0, 1]) if len(t_v) > 10 else float("nan")
+        ax.legend(loc="upper left", frameon=False, fontsize=17, title=f"{run_label}  (r = {r_corr:.4f})", title_fontsize=16)
+        cbar = fig.colorbar(im, ax=ax, pad=0.03, fraction=0.046)
+        cbar.set_label("Tracks / bin", fontsize=20)
+        cbar.ax.tick_params(labelsize=16)
+        _save_cms(ax, pvt_dir / fname, com, cms_label)
 
     # =========================================================================
-    # 03_detector_view: station summary + kinematics/tails + real event display
+    # 03_detector_view: Clean single-panel (10, 8) station, kinematic & event views
     # =========================================================================
     x = np.arange(N_SURFACES)
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 5.8))
+
+    # 1. Per-station position accuracy
+    fig, ax = plt.subplots(figsize=(10, 8))
     b_med = [float(np.median(a)) if len(a) else np.nan for a in arr["bend_st"]]
     b_p95 = [float(np.quantile(a, 0.95)) if len(a) else np.nan for a in arr["bend_st"]]
     n_med = [float(np.median(a)) if len(a) else np.nan for a in arr["nonb_st"]]
-    ax1.bar(x - 0.18, b_med, width=0.35, color="#2b6cb0", label=r"Bending $|\Delta r\phi|$ (median)")
-    ax1.bar(x + 0.18, n_med, width=0.35, color="#dd6b20", label=r"Non-bend $|\Delta z/\Delta r|$ (median)")
-    ax1.scatter(x - 0.18, b_p95, color="#e53e3e", marker="D", s=42, zorder=5, label=r"Bending $|\Delta r\phi|$ (95%)")
-    ax1.axvline(N_BARREL - 0.5, color="0.4", ls="--", lw=1.0)
-    ax1.set_xticks(x)
-    ax1.set_xticklabels(SURFACE_NAMES, rotation=35, ha="right", fontsize=11)
-    ax1.set_yscale("log")
-    ax1.set_ylabel(r"Truth $\mu$ Position Error [cm]", fontsize=12)
-    ax1.set_title("Per-Station Position Accuracy (MB1–ME4)", fontsize=13, pad=26)
-    ax1.grid(True, axis="y", alpha=0.3)
-    ax1.legend(fontsize=10, loc="upper left")
-    hep.cms.label(cms_label, ax=ax1, data=False, com=com, fontsize=13)
+    ax.bar(x - 0.19, b_med, width=0.36, color=CMS_BLUE, label=r"Bending $|\Delta(r\phi)|$ (median)")
+    ax.bar(x + 0.19, n_med, width=0.36, color=CMS_ORANGE, label=r"Non-bending $|\Delta z / \Delta r|$ (median)")
+    ax.scatter(x - 0.19, b_p95, color=CMS_RED, marker="D", s=70, zorder=5, label=r"Bending $|\Delta(r\phi)|$ (95%)")
+    ax.axvline(N_BARREL - 0.5, color="0.4", ls="--", lw=1.2)
+    ax.set_xticks(x)
+    ax.set_xticklabels(SURFACE_NAMES, rotation=35, ha="right")
+    ax.set_yscale("log")
+    vals_pos = [v for v in (*b_med, *n_med, *b_p95) if np.isfinite(v) and v > 0]
+    if vals_pos:
+        ax.set_ylim(min(vals_pos) * 0.5, max(vals_pos) * 18.0)
+    ax.set_ylabel(r"Truth $\mu$ Position Error [cm]")
+    ax.grid(True, axis="y", alpha=0.15)
+    ax.legend(loc="upper right", frameon=False, fontsize=16, title=f"{sample_label}  ({run_label})", title_fontsize=16)
+    _save_cms(ax, det_dir / "station_position.png", com, cms_label)
 
+    # 2. Per-station angular accuracy
+    fig, ax = plt.subplots(figsize=(10, 8))
     a_med = [float(np.median(a)) if len(a) else np.nan for a in arr["ang_st"]]
     a_p90 = [float(np.quantile(a, 0.90)) if len(a) else np.nan for a in arr["ang_st"]]
-    ax2.bar(x, a_med, width=0.55, color="#2f855a", alpha=0.85, label=r"Truth $\mu$ $\Delta\theta$ (median)")
-    ax2.scatter(x, a_p90, color="#e53e3e", marker="D", s=45, zorder=5, label=r"Truth $\mu$ $\Delta\theta$ (90%)")
-    ax2.axvline(N_BARREL - 0.5, color="0.4", ls="--", lw=1.0)
-    ax2.set_xticks(x)
-    ax2.set_xticklabels(SURFACE_NAMES, rotation=35, ha="right", fontsize=11)
-    ax2.set_yscale("log")
-    ax2.set_ylabel(r"Direction Error $\Delta\theta$ [mrad]", fontsize=12)
-    ax2.set_title("Per-Station Direction Accuracy", fontsize=13, pad=26)
-    ax2.grid(True, axis="y", alpha=0.3)
-    ax2.legend(fontsize=10, loc="upper left")
-    fig.suptitle(f"Detector Station Summary — {run_label}", fontsize=15, y=1.04)
-    fig.tight_layout()
-    fig.savefig(det_dir / "station_summary.png", dpi=150, bbox_inches="tight")
-    plt.close(fig)
+    ax.bar(x, a_med, width=0.55, color=CMS_BLUE, alpha=0.9, label=r"Truth $\mu$ $\Delta\theta$ (median)")
+    ax.scatter(x, a_p90, color=CMS_RED, marker="D", s=75, zorder=5, label=r"Truth $\mu$ $\Delta\theta$ (90%)")
+    ax.axvline(N_BARREL - 0.5, color="0.4", ls="--", lw=1.2)
+    ax.set_xticks(x)
+    ax.set_xticklabels(SURFACE_NAMES, rotation=35, ha="right")
+    ax.set_yscale("log")
+    vals_ang = [v for v in (*a_med, *a_p90) if np.isfinite(v) and v > 0]
+    if vals_ang:
+        ax.set_ylim(min(vals_ang) * 0.5, max(vals_ang) * 12.0)
+    ax.set_ylabel(r"Direction Error $\Delta\theta$ [mrad]")
+    ax.grid(True, axis="y", alpha=0.15)
+    ax.legend(loc="upper right", frameon=False, fontsize=16, title=f"{sample_label}  ({run_label})", title_fontsize=16)
+    _save_cms(ax, det_dir / "station_direction.png", com, cms_label)
 
-    # err_vs_pt_eta.png
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 5.8))
-    im = ax1.pcolormesh(
-        arr["eta_edges_2d"], arr["pt_edges_2d"], arr["err_2d"].T,
-        norm=LogNorm(vmin=0.1, vmax=15.0), cmap="viridis",
+    # 3. 2D (|eta|, pT) median 3D error map
+    fig, ax = plt.subplots(figsize=(10, 8))
+    cmap = plt.get_cmap("viridis").copy()
+    cmap.set_bad("white")
+    im = ax.pcolormesh(
+        arr["eta_edges_2d"], arr["pt_edges_2d"], np.ma.masked_invalid(arr["err_2d"].T),
+        norm=LogNorm(vmin=0.1, vmax=10.0), cmap=cmap, shading="auto",
     )
-    ax1.set_yscale("log")
-    ax1.set_xlabel(r"$|\eta|$", fontsize=13)
-    ax1.set_ylabel(r"Track $p_T$ [GeV]", fontsize=13)
-    ax1.set_title("Tracker Muon Median 3D Error [cm]", fontsize=13, pad=26)
-    fig.colorbar(im, ax=ax1, label="Median 3D error [cm]")
-    hep.cms.label(cms_label, ax=ax1, data=False, com=com, fontsize=13)
+    ax.set_yscale("log")
+    ax.set_xlabel(r"Tracker Muon $|\eta|$")
+    ax.set_ylabel(r"Tracker Muon $p_T$ [GeV]")
+    cbar = fig.colorbar(im, ax=ax, pad=0.03, fraction=0.046)
+    cbar.set_label("Median 3D Propagation Error [cm]", fontsize=20)
+    cbar.ax.tick_params(labelsize=16)
+    _save_cms(ax, det_dir / "err_2d_pt_eta.png", com, cms_label)
 
+    # 4. 1D pT quantiles (Median / 90% / 95% / 99%)
+    fig, ax = plt.subplots(figsize=(10, 8))
     pe = arr["pt_edges_1d"]
     ctrs = np.sqrt(pe[:-1] * pe[1:])
     med_p = [float(np.median(a)) if len(a) >= 10 else np.nan for a in arr["pt_err_mu"]]
     p90_p = [float(np.quantile(a, 0.90)) if len(a) >= 10 else np.nan for a in arr["pt_err_mu"]]
+    p95_p = [float(np.quantile(a, 0.95)) if len(a) >= 10 else np.nan for a in arr["pt_err_mu"]]
     p99_p = [float(np.quantile(a, 0.99)) if len(a) >= 10 else np.nan for a in arr["pt_err_mu"]]
-    fail_p = [100.0 * float(np.mean(a > 10.0)) if len(a) >= 10 else np.nan for a in arr["pt_err_mu"]]
-    ax2.plot(ctrs, med_p, "o-", color="#2b6cb0", lw=2, label="Median [cm]")
-    ax2.plot(ctrs, p90_p, "s--", color="#dd6b20", lw=2, label="90th pct [cm]")
-    ax2.plot(ctrs, p99_p, "^:", color="#e53e3e", lw=2, label="99th pct [cm]")
-    ax2.set_xscale("log")
-    ax2.set_yscale("log")
-    ax2.set_xlabel(r"Tracker Muon $p_T$ [GeV]", fontsize=13)
-    ax2.set_ylabel("3D Propagation Error [cm]", fontsize=13)
-    ax2.grid(True, which="both", alpha=0.25)
-    ax2_r = ax2.twinx()
-    ax2_r.plot(ctrs, fail_p, "D-", color="#805ad5", lw=1.8, alpha=0.85, label="Fail (>10 cm) [%]")
-    ax2_r.set_ylabel("Failure Rate (err > 10 cm) [%]", color="#805ad5", fontsize=12)
-    ax2_r.tick_params(axis="y", labelcolor="#805ad5")
-    ax2_r.set_ylim(0, max(5.0, float(np.nanmax(fail_p)) * 1.3 if np.any(np.isfinite(fail_p)) else 5.0))
-    l1, lb1 = ax2.get_legend_handles_labels()
-    l2, lb2 = ax2_r.get_legend_handles_labels()
-    ax2.legend(l1 + l2, lb1 + lb2, fontsize=10, loc="upper right")
-    ax2.set_title(r"Tail Error & Failure Rate vs $p_T$", fontsize=13, pad=26)
-    fig.suptitle(f"Kinematics & Tail Robustness — {run_label}", fontsize=15, y=1.04)
-    fig.tight_layout()
-    fig.savefig(det_dir / "err_vs_pt_eta.png", dpi=150, bbox_inches="tight")
-    plt.close(fig)
+    ax.plot(ctrs, med_p, "o-", color=CMS_BLUE, lw=2.5, ms=7, label="Median")
+    ax.plot(ctrs, p90_p, "s--", color=CMS_ORANGE, lw=2.2, ms=7, label="90th percentile")
+    ax.plot(ctrs, p95_p, "D-.", color=CMS_PURPLE, lw=2.2, ms=6, label="95th percentile")
+    ax.plot(ctrs, p99_p, "^:", color=CMS_RED, lw=2.2, ms=7, label="99th percentile")
+    ax.set_xscale("log")
+    ax.set_yscale("log")
+    vals_q = [v for v in (*med_p, *p99_p) if np.isfinite(v) and v > 0]
+    if vals_q:
+        ax.set_ylim(min(vals_q) * 0.6, max(vals_q) * 10.0)
+    ax.set_xlabel(r"Tracker Muon $p_T$ [GeV]")
+    ax.set_ylabel("3D Propagation Error [cm]")
+    ax.grid(True, which="both", alpha=0.15)
+    ax.legend(loc="upper right", frameon=False, fontsize=16, title=f"{sample_label}  ({run_label})", title_fontsize=16)
+    _save_cms(ax, det_dir / "err_vs_pt.png", com, cms_label)
 
-    # event_display.png: Real event x-y (transverse) and z-r (longitudinal) views
+    # 5. Real Event Display — TWO separate clean (10, 8) plots (x-y and z-r)
     ed = arr.get("event_display")
     if ed is not None:
-        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 7.2))
-        theta = np.linspace(0, 2 * np.pi, 300)
+        # 5a. Transverse x-y view
+        fig, ax = plt.subplots(figsize=(9, 9))
+        theta = np.linspace(0, 2 * np.pi, 360)
         for rad in BARREL_RADII:
-            ax1.plot(rad * np.cos(theta), rad * np.sin(theta), color="0.82", lw=1.0, ls="--", zorder=1)
-        ax1.plot(120 * np.cos(theta), 120 * np.sin(theta), color="0.65", lw=1.0, ls=":", zorder=1)
-
-        # Draw CMS reference cylinders & disks on z-r view
-        for rad in BARREL_RADII:
-            ax2.plot([-660, 660], [rad, rad], color="0.82", lw=1.0, ls="--", zorder=1)
-        for z_abs in ENDCAP_ABS_Z:
-            ax2.plot([z_abs, z_abs], [50, 720], color="0.82", lw=1.0, ls="--", zorder=1)
-            ax2.plot([-z_abs, -z_abs], [50, 720], color="0.82", lw=1.0, ls="--", zorder=1)
-
-        # Plot reconstructed segments
-        all_segs = np.concatenate([ed["dt_pos"], ed["csc_pos"], ed["gem_pos"]], axis=0)
+            ax.plot(rad * np.cos(theta), rad * np.sin(theta), color="0.80", lw=1.1, ls="--", zorder=1)
+        ax.plot(120 * np.cos(theta), 120 * np.sin(theta), color="0.65", lw=1.1, ls=":", zorder=1)
         if len(ed["dt_pos"]):
-            ax1.scatter(ed["dt_pos"][:, 0], ed["dt_pos"][:, 1], c="#e53e3e", marker="*", s=65, alpha=0.75, zorder=3, label="DT segments")
-        if len(all_segs):
-            seg_r = np.hypot(all_segs[:, 0], all_segs[:, 1])
-            ax2.scatter(all_segs[:, 2], seg_r, c="#e53e3e", marker="*", s=55, alpha=0.65, zorder=3, label="DT/CSC/GEM segments")
+            ax.scatter(ed["dt_pos"][:, 0], ed["dt_pos"][:, 1], c=CMS_RED, marker="*", s=95, alpha=0.85, zorder=3, label="DT segments")
+        palette = [CMS_BLUE, CMS_ORANGE, CMS_PURPLE, CMS_GREEN]
+        labeled_prop = False
+        for ti in range(len(ed["pt"])):
+            vb = ed["valid"][ti, :N_BARREL]
+            if not np.any(vb):
+                continue
+            btx = ed["true_xyz"][ti, :N_BARREL, 0][vb]
+            bty = ed["true_xyz"][ti, :N_BARREL, 1][vb]
+            bpx = ed["pred_xyz"][ti, :N_BARREL, 0][vb]
+            bpy = ed["pred_xyz"][ti, :N_BARREL, 1][vb]
+            ax.plot(np.r_[0.0, btx], np.r_[0.0, bty], color=palette[ti % len(palette)], lw=1.8, alpha=0.75, zorder=2)
+            ax.scatter(btx, bty, facecolors="none", edgecolors=CMS_GREEN, s=140, lw=2.3, zorder=4,
+                       label="CMSSW True" if not labeled_prop else None)
+            ax.scatter(bpx, bpy, c=CMS_BLUE, marker="x", s=100, lw=2.3, zorder=5,
+                       label="Neural Pred" if not labeled_prop else None)
+            labeled_prop = True
+        ax.set_aspect("equal")
+        ax.set_xlim(-820, 820)
+        ax.set_ylim(-820, 820)
+        ax.set_xlabel("x [cm]")
+        ax.set_ylabel("y [cm]")
+        ax.legend(loc="upper left", frameon=False, fontsize=16, title=f"Event #{ed['event_idx']} ({run_label})", title_fontsize=15)
+        _save_cms(ax, det_dir / "event_xy.png", com, cms_label)
 
-        # Plot Truth mu propagation trajectories (CMSSW True vs Neural Pred)
-        colors = plt.get_cmap("tab10")
+        # 5b. Longitudinal z-r view
+        fig, ax = plt.subplots(figsize=(11, 8))
+        for rad in BARREL_RADII:
+            ax.plot([-660, 660], [rad, rad], color="0.80", lw=1.1, ls="--", zorder=1)
+        for z_abs in ENDCAP_ABS_Z:
+            ax.plot([z_abs, z_abs], [50, 720], color="0.80", lw=1.1, ls="--", zorder=1)
+            ax.plot([-z_abs, -z_abs], [50, 720], color="0.80", lw=1.1, ls="--", zorder=1)
+        all_segs = np.concatenate([ed["dt_pos"], ed["csc_pos"], ed["gem_pos"]], axis=0)
+        if len(all_segs):
+            ax.scatter(all_segs[:, 2], np.hypot(all_segs[:, 0], all_segs[:, 1]),
+                       c=CMS_RED, marker="*", s=75, alpha=0.7, zorder=3, label="DT/CSC/GEM segments")
         for ti in range(len(ed["pt"])):
             v = ed["valid"][ti]
             tx, ty, tz = ed["true_xyz"][ti, v, 0], ed["true_xyz"][ti, v, 1], ed["true_xyz"][ti, v, 2]
             px, py, pz = ed["pred_xyz"][ti, v, 0], ed["pred_xyz"][ti, v, 1], ed["pred_xyz"][ti, v, 2]
-            tr = np.hypot(tx, ty)
-            pr = np.hypot(px, py)
-            col = colors(ti % 10)
-            vb = v[:N_BARREL]
-            if np.any(vb):
-                btx, bty = ed["true_xyz"][ti, :N_BARREL, 0][vb], ed["true_xyz"][ti, :N_BARREL, 1][vb]
-                bpx, bpy = ed["pred_xyz"][ti, :N_BARREL, 0][vb], ed["pred_xyz"][ti, :N_BARREL, 1][vb]
-                ax1.plot(np.r_[0.0, btx], np.r_[0.0, bty], color=col, lw=1.2, alpha=0.6, zorder=2)
-                ax1.scatter(btx, bty, facecolors="none", edgecolors="#2f855a", s=95, lw=2.0, zorder=4,
-                            label="CMSSW True prop" if ti == 0 else None)
-                ax1.scatter(bpx, bpy, c="#2b6cb0", marker="x", s=70, lw=2.0, zorder=5,
-                            label="Neural Pred prop" if ti == 0 else None)
+            tr, pr = np.hypot(tx, ty), np.hypot(px, py)
             order = np.argsort(np.hypot(tz, tr))
-            ax2.plot(np.r_[0.0, tz[order]], np.r_[0.0, tr[order]], color=col, lw=1.2, alpha=0.65, zorder=2,
-                     label=rf"$\mu_{ti+1}$ ($p_T={ed['pt'][ti]:.1f}$, $\eta={ed['eta'][ti]:+.2f}$)")
-            ax2.scatter(tz, tr, facecolors="none", edgecolors="#2f855a", s=95, lw=2.0, zorder=4,
-                        label="CMSSW True prop" if ti == 0 else None)
-            ax2.scatter(pz, pr, c="#2b6cb0", marker="x", s=70, lw=2.0, zorder=5,
-                        label="Neural Pred prop" if ti == 0 else None)
-
-        ax1.set_aspect("equal")
-        ax1.set_xlim(-780, 780)
-        ax1.set_ylim(-780, 780)
-        ax1.set_xlabel("x [cm]", fontsize=12)
-        ax1.set_ylabel("y [cm]", fontsize=12)
-        ax1.set_title(f"Transverse (x–y) View — Event #{ed['event_idx']}", fontsize=13, pad=26)
-        ax1.legend(fontsize=9, loc="upper right")
-        hep.cms.label(cms_label, ax=ax1, data=False, com=com, fontsize=13)
-
-        ax2.set_xlim(-1100, 1100)
-        ax2.set_ylim(0, 780)
-        ax2.set_xlabel("z [cm]", fontsize=12)
-        ax2.set_ylabel("r [cm]", fontsize=12)
-        ax2.set_title(f"Longitudinal (z–r) View — Event #{ed['event_idx']}", fontsize=13, pad=26)
-        ax2.legend(fontsize=8.5, loc="upper center", ncol=1, frameon=True, framealpha=0.92)
-
-        fig.suptitle(f"Real Event Display (True vs Neural Propagator vs Segments) — {run_label}", fontsize=15, y=1.04)
-        fig.tight_layout()
-        fig.savefig(det_dir / "event_display.png", dpi=150, bbox_inches="tight")
-        plt.close(fig)
+            ax.plot(np.r_[0.0, tz[order]], np.r_[0.0, tr[order]], color=palette[ti % len(palette)], lw=1.8, alpha=0.75, zorder=2,
+                    label=rf"$\mu_{ti+1}$ ($p_T={ed['pt'][ti]:.1f}$ GeV, $\eta={ed['eta'][ti]:+.2f}$)")
+            ax.scatter(tz, tr, facecolors="none", edgecolors=CMS_GREEN, s=140, lw=2.3, zorder=4,
+                       label="CMSSW True" if ti == 0 else None)
+            ax.scatter(pz, pr, c=CMS_BLUE, marker="x", s=100, lw=2.3, zorder=5,
+                       label="Neural Pred" if ti == 0 else None)
+        ax.set_xlim(-1120, 1120)
+        ax.set_ylim(0, 880)
+        ax.set_xlabel("z [cm]")
+        ax.set_ylabel("r [cm]")
+        ax.legend(loc="upper center", frameon=False, fontsize=14, ncol=2)
+        _save_cms(ax, det_dir / "event_zr.png", com, cms_label)
 
     (out_dir / "prop_metrics.json").write_text(json.dumps(metrics, indent=2) + "\n")
-    print(f"Saved intuitive propagator plots (01_residuals / 02_pred_vs_true / 03_detector_view) + prop_metrics.json -> {out_dir}")
+    print(f"Saved CMS-style propagator plots -> {out_dir}")
 
 
 def plot_grid_summary(
@@ -832,7 +836,7 @@ def plot_grid_summary(
     com: float = 14.0,
     cms_label: str = "Private Work",
 ) -> None:
-    """Generate 4 decision plots comparing all Propagator architectures in a grid."""
+    """Generate clean single-panel CMS comparison plots across a Propagator architecture grid."""
     out_dir.mkdir(parents=True, exist_ok=True)
     if not records:
         raise SystemExit("No propagator metrics found for grid summary.")
@@ -843,153 +847,137 @@ def plot_grid_summary(
     p95s = [records[n]["truth_muon_p95_cm"] for n in names]
     tk_tnr = [records[n].get("topk_2d", {}).get("tnr999_pct", np.nan) for n in names]
 
-    # 1. Pareto frontier
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 6.2))
-    ax1.scatter(cpus, meds, s=90, color="#2b6cb0", zorder=4, label=r"Truth $\mu$ median [cm]")
-    ax1.scatter(cpus, p95s, s=75, color="#e53e3e", marker="D", zorder=4, label=r"Truth $\mu$ 95% [cm]")
+    # 1. Pareto: CPU ms vs Truth mu error [cm]
+    fig, ax = plt.subplots(figsize=(10, 8))
+    ax.scatter(cpus, meds, s=110, color=CMS_BLUE, zorder=4, label=r"Truth $\mu$ median [cm]")
+    ax.scatter(cpus, p95s, s=95, color=CMS_RED, marker="D", zorder=4, label=r"Truth $\mu$ 95% [cm]")
     for n, cx, my in zip(names, cpus, meds):
-        ax1.annotate(n.replace("prop-resmlp-", ""), (cx, my), textcoords="offset points", xytext=(5, 4), fontsize=9)
-    ax1.set_xscale("log")
-    ax1.set_yscale("log")
-    ax1.set_xlabel("Propagator 1-Thread CPU Latency [ms / 1350 tracks]", fontsize=12)
-    ax1.set_ylabel(r"Truth $\mu$ 3D Error [cm] (lower is better)", fontsize=12)
-    ax1.set_title("Propagator Accuracy vs CPU Latency", fontsize=13, pad=26)
-    ax1.grid(True, which="both", alpha=0.25)
-    ax1.legend(fontsize=10)
-    hep.cms.label(cms_label, ax=ax1, data=False, com=com, fontsize=13)
+        ax.annotate(n.replace("prop-resmlp-", ""), (cx, my), textcoords="offset points", xytext=(6, 5), fontsize=13)
+    ax.set_xscale("log")
+    ax.set_yscale("log")
+    ax.set_xlabel("Propagator 1-Thread CPU Latency [ms / event]")
+    ax.set_ylabel(r"Truth $\mu$ 3D Error [cm]")
+    ax.grid(True, which="both", alpha=0.15)
+    ax.legend(loc="upper right", frameon=False, fontsize=17)
+    _save_cms(ax, out_dir / "pareto_error.png", com, cms_label)
 
+    # 2. Pareto: CPU ms vs zero-param TopK-2D TNR@99.9%
     valid_tk = [(n, cx, ty) for n, cx, ty in zip(names, cpus, tk_tnr) if np.isfinite(ty)]
     if valid_tk:
-        ax2.scatter([v[1] for v in valid_tk], [v[2] for v in valid_tk], s=100, color="#2f855a", zorder=4)
+        fig, ax = plt.subplots(figsize=(10, 8))
+        ax.scatter([v[1] for v in valid_tk], [v[2] for v in valid_tk], s=120, color=CMS_GREEN, zorder=4)
         for n, cx, ty in valid_tk:
-            ax2.annotate(n.replace("prop-resmlp-", ""), (cx, ty), textcoords="offset points", xytext=(5, 4), fontsize=9)
-    ax2.set_xscale("log")
-    ax2.set_xlabel("Propagator 1-Thread CPU Latency [ms / 1350 tracks]", fontsize=12)
-    ax2.set_ylabel("Zero-Param TopK-2D TNR @ WP 99.9% [%]", fontsize=12)
-    ax2.set_title("Downstream Matching Proxy (No Learned Matcher)", fontsize=13, pad=26)
-    ax2.grid(True, which="both", alpha=0.25)
-    fig.suptitle("Propagator Architecture Scaling — Pareto Frontier", fontsize=15, y=1.04)
-    fig.tight_layout()
-    fig.savefig(out_dir / "prop_grid_pareto.png", dpi=150, bbox_inches="tight")
-    plt.close(fig)
+            ax.annotate(n.replace("prop-resmlp-", ""), (cx, ty), textcoords="offset points", xytext=(6, 5), fontsize=13)
+        ax.set_xscale("log")
+        ax.set_xlabel("Propagator 1-Thread CPU Latency [ms / event]")
+        ax.set_ylabel("Zero-Param TopK-2D TNR @ WP 99.9% [%]")
+        ax.grid(True, which="both", alpha=0.15)
+        _save_cms(ax, out_dir / "pareto_topk.png", com, cms_label)
 
-    # 2. Width x Depth heatmaps
+    # 3. Width x Depth heatmaps (individual crisp plots)
     parsed = [(int(m.group(1)), int(m.group(2)), n) for n in names if (m := re.search(r"(\d+)x(\d+)$", n))]
     widths = sorted({w for w, _, _ in parsed})
     depths = sorted({d for _, d, _ in parsed})
     if widths and depths:
-        fig, axes = plt.subplots(2, 2, figsize=(13, 10))
-        panels = [
-            ("truth_muon_med_cm", r"Truth $\mu$ Median Error [cm]", "viridis_r", "{:.3f}"),
-            ("truth_muon_p95_cm", r"Truth $\mu$ 95% Error [cm]", "viridis_r", "{:.2f}"),
-            ("overlap_med_cm", r"Overlap ($0.8<|\eta|<1.6$) Median [cm]", "viridis_r", "{:.3f}"),
-            ("prop_cpu_ms_1thread_1350trk", "1-Thread CPU Latency [ms/evt]", "magma_r", "{:.1f}"),
+        hm_specs = [
+            ("truth_muon_med_cm", r"Truth $\mu$ Median 3D Error [cm]", "heatmap_med_cm.png", "viridis_r", "{:.3f}"),
+            ("truth_muon_p95_cm", r"Truth $\mu$ 95% 3D Error [cm]", "heatmap_p95_cm.png", "viridis_r", "{:.2f}"),
+            ("prop_cpu_ms_1thread_1350trk", "1-Thread CPU Latency [ms / event]", "heatmap_cpu_ms.png", "magma_r", "{:.1f}"),
         ]
-        for ax, (key, title, cmap, fmt) in zip(axes.flat, panels):
+        for key, clabel, fname, cmap, fmt in hm_specs:
             grid = np.full((len(widths), len(depths)), np.nan)
             for w, d, n in parsed:
                 val = records[n].get(key)
                 if val is not None:
                     grid[widths.index(w), depths.index(d)] = float(val)
+            fig, ax = plt.subplots(figsize=(9.5, 8))
             im = ax.imshow(grid, cmap=cmap, aspect="auto")
             ax.set_xticks(range(len(depths)))
-            ax.set_xticklabels([str(d) for d in depths], fontsize=11)
+            ax.set_xticklabels([str(d) for d in depths])
             ax.set_yticks(range(len(widths)))
-            ax.set_yticklabels([str(w) for w in widths], fontsize=11)
-            ax.set_xlabel("Depth (ResMLP Blocks)", fontsize=11)
-            ax.set_ylabel("Width (Hidden Dim)", fontsize=11)
-            ax.set_title(title, fontsize=13)
+            ax.set_yticklabels([str(w) for w in widths])
+            ax.set_xlabel("Depth (ResMLP Blocks)")
+            ax.set_ylabel("Width (Hidden Dimension)")
             for wi in range(len(widths)):
                 for di in range(len(depths)):
                     v = grid[wi, di]
                     if np.isfinite(v):
                         ax.text(di, wi, fmt.format(v), ha="center", va="center", color="white",
-                                fontsize=11, fontweight="bold",
-                                bbox=dict(boxstyle="round,pad=0.2", fc="black", alpha=0.35, lw=0))
-            fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
-        fig.suptitle("Propagator Width x Depth Scaling Heatmaps", fontsize=15, y=1.01)
-        fig.tight_layout()
-        fig.savefig(out_dir / "prop_grid_heatmap.png", dpi=150, bbox_inches="tight")
-        plt.close(fig)
+                                fontsize=18, fontweight="bold",
+                                bbox=dict(boxstyle="round,pad=0.25", fc="black", alpha=0.35, lw=0))
+            cbar = fig.colorbar(im, ax=ax, pad=0.03, fraction=0.046)
+            cbar.set_label(clabel, fontsize=20)
+            cbar.ax.tick_params(labelsize=16)
+            _save_cms(ax, out_dir / fname, com, cms_label)
 
-    # 3. Residual overlay across models (from cached overlay_hists)
-    fig, axes = plt.subplots(1, 3, figsize=(18, 5.5))
+    # 4. Individual residual overlays across grid models
     cmap_l = plt.get_cmap("tab10")
-    ov_specs = [
-        ("pos_bend", r"Bending $\Delta(r\phi)$ [cm]"),
-        ("pos_nonbend", r"Non-bend $\Delta z/\Delta r$ [cm]"),
-        ("ang_mrad", r"Direction Error $\Delta\theta$ [mrad]"),
-    ]
-    for ax, (okey, xlabel) in zip(axes, ov_specs):
+    for okey, xlabel, fname in (
+        ("pos_bend", r"Bending Residual $\Delta(r\phi)$ [cm]", "overlay_pos_bend.png"),
+        ("pos_nonbend", r"Non-bending Residual $\Delta z$ (B) / $\Delta r$ (E) [cm]", "overlay_pos_nonbend.png"),
+        ("ang_mrad", r"Direction Error $\Delta\theta$ [mrad]", "overlay_ang.png"),
+    ):
+        fig, ax = plt.subplots(figsize=(10, 8))
+        ymax = 1e-2
         for idx, n in enumerate(names):
             hp = records[n].get("overlay_hists", {}).get(okey)
             if not hp or not hp.get("density"):
                 continue
             dens = np.asarray(hp["density"])
             edges = np.linspace(hp["lo"], hp["hi"], len(dens) + 1)
-            ctrs = 0.5 * (edges[:-1] + edges[1:])
-            ax.plot(ctrs, dens, lw=1.8, color=cmap_l(idx % 10), label=n.replace("prop-resmlp-", ""))
+            ymax = max(ymax, float(dens.max()))
+            ax.stairs(dens, edges, lw=2.2, color=cmap_l(idx % 10), label=n.replace("prop-resmlp-", ""))
         ax.set_yscale("log")
-        ax.set_xlabel(xlabel, fontsize=12)
-        ax.set_ylabel("Density", fontsize=12)
-        ax.grid(True, which="both", alpha=0.25)
-        ax.legend(fontsize=8.5, ncol=2)
-    hep.cms.label(cms_label, ax=axes[0], data=False, com=com, fontsize=14)
-    fig.suptitle(r"Truth $\mu$ Residual Distribution Overlay Across Grid Models", fontsize=15, y=1.03)
-    fig.tight_layout()
-    fig.savefig(out_dir / "prop_grid_residuals.png", dpi=150, bbox_inches="tight")
-    plt.close(fig)
+        ax.set_ylim(ymax * 1e-4, ymax * 40.0)
+        ax.set_xlabel(xlabel)
+        ax.set_ylabel("Normalized")
+        ax.grid(alpha=0.15)
+        ax.legend(loc="upper right", frameon=False, fontsize=14, ncol=2)
+        _save_cms(ax, out_dir / fname, com, cms_label)
 
-    # 4. Station overlay
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 5.8))
+    # 5. Station-by-station median comparison across grid models
+    fig, ax = plt.subplots(figsize=(10, 8))
     x = np.arange(N_SURFACES)
+    vals_all = []
     for idx, n in enumerate(names):
         st = records[n].get("per_station", {})
         med_s = [st.get(s, {}).get("dist3d_med_cm", np.nan) for s in SURFACE_NAMES]
-        fail_s = [st.get(s, {}).get("fail_gt10cm_pct", np.nan) for s in SURFACE_NAMES]
-        col = cmap_l(idx % 10)
-        short = n.replace("prop-resmlp-", "")
-        ax1.plot(x, med_s, "o-", color=col, lw=1.8, ms=5, label=short)
-        ax2.plot(x, fail_s, "s-", color=col, lw=1.8, ms=5, label=short)
-    for ax in (ax1, ax2):
-        ax.axvline(N_BARREL - 0.5, color="0.4", ls="--", lw=1.0)
-        ax.set_xticks(x)
-        ax.set_xticklabels(SURFACE_NAMES, rotation=35, ha="right", fontsize=11)
-        ax.grid(True, alpha=0.3)
-        ax.legend(fontsize=9, ncol=2)
-    ax1.set_yscale("log")
-    ax1.set_ylabel(r"Truth $\mu$ Median 3D Error [cm]", fontsize=12)
-    ax1.set_title("Per-Station Accuracy Comparison", fontsize=13, pad=26)
-    ax2.set_ylabel(r"Truth $\mu$ Failure Rate (>10 cm) [%]", fontsize=12)
-    ax2.set_title("Per-Station Outlier Failure Rate (>10 cm)", fontsize=13, pad=26)
-    hep.cms.label(cms_label, ax=ax1, data=False, com=com, fontsize=13)
-    fig.suptitle("Propagator Station-by-Station Breakdown Across Grid", fontsize=15, y=1.04)
-    fig.tight_layout()
-    fig.savefig(out_dir / "prop_grid_station_overlay.png", dpi=150, bbox_inches="tight")
-    plt.close(fig)
+        vals_all.extend(v for v in med_s if np.isfinite(v) and v > 0)
+        ax.plot(x, med_s, "o-", color=cmap_l(idx % 10), lw=2.2, ms=6, label=n.replace("prop-resmlp-", ""))
+    ax.axvline(N_BARREL - 0.5, color="0.4", ls="--", lw=1.2)
+    ax.set_xticks(x)
+    ax.set_xticklabels(SURFACE_NAMES, rotation=35, ha="right")
+    ax.set_yscale("log")
+    if vals_all:
+        ax.set_ylim(min(vals_all) * 0.5, max(vals_all) * 12.0)
+    ax.set_ylabel(r"Truth $\mu$ Median 3D Error [cm]")
+    ax.grid(True, axis="y", alpha=0.15)
+    ax.legend(loc="upper right", frameon=False, fontsize=14, ncol=2)
+    _save_cms(ax, out_dir / "overlay_stations.png", com, cms_label)
 
     (out_dir / "prop_grid_summary.json").write_text(json.dumps(records, indent=2) + "\n")
-    print(f"Saved 4 grid summary plots + prop_grid_summary.json -> {out_dir}")
+    print(f"Saved CMS-style grid summary plots -> {out_dir}")
 
 
 def main() -> int:
     os.environ.setdefault("HDF5_USE_FILE_LOCKING", "FALSE")
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--dataset", default="phase2-mc", help="Dataset tag under output/{02_dataset,04_model,06_eval_model}/")
-    ap.add_argument("--prop-ckpt", type=Path, default=None, help="Single propagator.pt to evaluate")
-    ap.add_argument("--run-name", default=None, help="Run name (default: parent dir of --prop-ckpt)")
-    ap.add_argument("--grid", action="store_true", help="Evaluate all prop-resmlp-* models under 04_model/<dataset>/ and draw grid summary")
-    ap.add_argument("--force", action="store_true", help="Re-evaluate even if prop_metrics.json exists (in --grid mode)")
-    ap.add_argument("--h5", type=Path, default=None, help="Explicit test.h5 path")
-    ap.add_argument("--local-cache", type=Path, default=None, help="Optional local NVMe cache dir for staging EOS HDF5")
-    ap.add_argument("--max-events", type=int, default=5000, help="Events to evaluate (0 = full test.h5)")
-    ap.add_argument("--output", type=Path, default=None, help="Override output directory")
+    ap.add_argument("--dataset", default="phase2-mc")
+    ap.add_argument("--prop-ckpt", type=Path, default=None)
+    ap.add_argument("--run-name", default=None)
+    ap.add_argument("--grid", action="store_true")
+    ap.add_argument("--force", action="store_true")
+    ap.add_argument("--h5", type=Path, default=None)
+    ap.add_argument("--local-cache", type=Path, default=None)
+    ap.add_argument("--max-events", type=int, default=5000)
+    ap.add_argument("--output", type=Path, default=None)
     ap.add_argument("--cms-label", default="Private Work")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args()
 
     cfg = load_config(dataset=args.dataset)
     com = float(cfg.get("DMR_COM_ENERGY", "14.0"))
+    sample_label = cfg.get("DMR_SAMPLE_LABEL", r"$\mu^+\mu^- + 200\,\mathrm{PU}$")
     h5_src = (args.h5 or (STAGE_DIRS["02_dataset"] / args.dataset / "test.h5")).resolve()
     device = torch.device(args.device)
 
@@ -998,7 +986,7 @@ def main() -> int:
         rname = args.run_name or args.prop_ckpt.parent.name
         out_dir = args.output or (STAGE_DIRS["06_eval_model"] / args.dataset / rname)
         metrics, arr = evaluate_single_propagator(args.prop_ckpt, h5_local, max_events=args.max_events, device=device)
-        plot_single_propagator(metrics, arr, out_dir, rname, com=com, cms_label=args.cms_label)
+        plot_single_propagator(metrics, arr, out_dir, rname, com=com, sample_label=sample_label, cms_label=args.cms_label)
         return 0
 
     if args.grid:
@@ -1021,7 +1009,7 @@ def main() -> int:
                     h5_local = stage_h5_to_local(h5_src, args.local_cache)
                 print(f"Evaluating {rname} ({ckpt})...", flush=True)
                 metrics, arr = evaluate_single_propagator(ckpt, h5_local, max_events=args.max_events, device=device)
-                plot_single_propagator(metrics, arr, m_out, rname, com=com, cms_label=args.cms_label)
+                plot_single_propagator(metrics, arr, m_out, rname, com=com, sample_label=sample_label, cms_label=args.cms_label)
                 records[rname] = metrics
         grid_out = args.output or (eval_root / "prop_grid_summary")
         plot_grid_summary(records, grid_out, com=com, cms_label=args.cms_label)

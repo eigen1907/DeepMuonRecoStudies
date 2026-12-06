@@ -7,7 +7,7 @@ import argparse
 from pathlib import Path
 
 from studies.config import infer_dataset_name, load_config
-from studies.eval_dataset import plot_dataset_sample, read_sample
+from studies.eval_dataset import plot_dataset_sample, plot_prop_targets, read_sample
 from studies.h5_io import stage_h5_to_local
 from studies.paths import DEFAULT_TEST_H5, STAGE_DIRS
 
@@ -24,6 +24,10 @@ def main() -> None:
                         help="Optional local NVMe cache dir (e.g. /tmp/$USER/h5_cache) for fast EOS reads")
     parser.add_argument("--cms-label", default="Private Work",
                         help="CMS plot label (e.g. 'Private Work', 'Simulation Preliminary')")
+    parser.add_argument("--prop-only", action="store_true",
+                        help="Only draw 03_prop_targets/ plots without re-scanning full counts/kinematics")
+    parser.add_argument("--prop-max-events", type=int, default=300,
+                        help="Max events sampled for 03_prop_targets/ plots")
     args = parser.parse_args()
 
     if args.h5 is not None:
@@ -40,16 +44,30 @@ def main() -> None:
     tag = h5_path.parent.name
     output_dir = args.output or (STAGE_DIRS["03_eval_dataset"] / tag)
     staged_h5 = stage_h5_to_local(h5_path, args.local_cache)
-    counts, maps, truth = read_sample(staged_h5)
-    plot_dataset_sample(
-        counts=counts,
-        maps=maps,
-        truth=truth,
-        output_dir=output_dir,
-        data=cfg.get("DMR_IS_DATA", "0") == "1",
-        title=cfg.get("DMR_SAMPLE_LABEL", tag),
-        com=float(cfg.get("DMR_COM_ENERGY", "14.0")),
+    is_data = cfg.get("DMR_IS_DATA", "0") == "1"
+    title = cfg.get("DMR_SAMPLE_LABEL", tag)
+    com = float(cfg.get("DMR_COM_ENERGY", "14.0"))
+
+    if not args.prop_only:
+        counts, maps, truth = read_sample(staged_h5)
+        plot_dataset_sample(
+            counts=counts,
+            maps=maps,
+            truth=truth,
+            output_dir=output_dir,
+            data=is_data,
+            title=title,
+            com=com,
+            cms_label=args.cms_label,
+        )
+    plot_prop_targets(
+        staged_h5,
+        output_dir,
+        data=is_data,
+        title=title,
+        com=com,
         cms_label=args.cms_label,
+        max_events=args.prop_max_events,
     )
 
 

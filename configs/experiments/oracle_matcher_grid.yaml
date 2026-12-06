@@ -1,0 +1,143 @@
+# Stage 2 Oracle-Pretrained Matcher 3x3 Architecture Scaling Grid:
+#   CompetitionMLP width in {32, 128, 512} x depth in {2, 4, 6} (9 independent GPU jobs).
+# Uses CMSSW SteppingHelix true track_prop_* directly (Oracle Ceiling + pretrain checkpoints).
+# Uniform loss (FocalLoss gamma=2.0, pos_weight=50.0) across all 9 matchers.
+
+family: propagator
+description: "3x3 Oracle CompetitionMLP Matcher grid ({32,128,512}x{2,4,6} on CMSSW true prop)"
+
+condor:
+  flavour: workday
+  min_gpu_cc: "7.0"
+  cpus: 6
+  memory: 18GB
+  disk: 210GB
+
+matchers:
+  - name: mlp-32x2
+    hidden_dim: 32
+    num_layers: 2
+    dropout: 0.0
+    pos_weight: 50.0
+    focal_gamma: 2.0
+    lr: 2.5e-3
+    epochs: 12
+    weight_decay: 1.0e-4
+  - name: mlp-32x4
+    hidden_dim: 32
+    num_layers: 4
+    dropout: 0.0
+    pos_weight: 50.0
+    focal_gamma: 2.0
+    lr: 2.0e-3
+    epochs: 12
+    weight_decay: 1.0e-4
+  - name: mlp-32x6
+    hidden_dim: 32
+    num_layers: 6
+    dropout: 0.0
+    pos_weight: 50.0
+    focal_gamma: 2.0
+    lr: 1.5e-3
+    epochs: 14
+    weight_decay: 1.0e-4
+  - name: mlp-128x2
+    hidden_dim: 128
+    num_layers: 2
+    dropout: 0.0
+    pos_weight: 50.0
+    focal_gamma: 2.0
+    lr: 1.8e-3
+    epochs: 12
+    weight_decay: 1.0e-4
+  - name: mlp-128x4
+    hidden_dim: 128
+    num_layers: 4
+    dropout: 0.0
+    pos_weight: 50.0
+    focal_gamma: 2.0
+    lr: 1.2e-3
+    epochs: 14
+    weight_decay: 1.0e-4
+  - name: mlp-128x6
+    hidden_dim: 128
+    num_layers: 6
+    dropout: 0.0
+    pos_weight: 50.0
+    focal_gamma: 2.0
+    lr: 1.0e-3
+    epochs: 14
+    weight_decay: 1.0e-4
+  - name: mlp-512x2
+    hidden_dim: 512
+    num_layers: 2
+    dropout: 0.0
+    pos_weight: 50.0
+    focal_gamma: 2.0
+    lr: 1.0e-3
+    epochs: 14
+    weight_decay: 1.0e-4
+  - name: mlp-512x4
+    hidden_dim: 512
+    num_layers: 4
+    dropout: 0.05
+    pos_weight: 50.0
+    focal_gamma: 2.0
+    lr: 7.0e-4
+    epochs: 14
+    weight_decay: 1.0e-4
+  - name: mlp-512x6
+    hidden_dim: 512
+    num_layers: 6
+    dropout: 0.05
+    pos_weight: 50.0
+    focal_gamma: 2.0
+    lr: 5.0e-4
+    epochs: 14
+    weight_decay: 1.0e-4
+
+runs:
+  prop-oracle-match-mlp-32x2:
+    note: "Oracle Matcher 32x2 (2.0k params)"
+    oracle_prop: true
+    matcher_presets: [mlp-32x2]
+
+  prop-oracle-match-mlp-32x4:
+    note: "Oracle Matcher 32x4 (4.1k params)"
+    oracle_prop: true
+    matcher_presets: [mlp-32x4]
+
+  prop-oracle-match-mlp-32x6:
+    note: "Oracle Matcher 32x6 (6.2k params)"
+    oracle_prop: true
+    matcher_presets: [mlp-32x6]
+
+  prop-oracle-match-mlp-128x2:
+    note: "Oracle Matcher 128x2 (20.1k params)"
+    oracle_prop: true
+    matcher_presets: [mlp-128x2]
+
+  prop-oracle-match-mlp-128x4:
+    note: "Oracle Matcher 128x4 (53.0k params)"
+    oracle_prop: true
+    matcher_presets: [mlp-128x4]
+
+  prop-oracle-match-mlp-128x6:
+    note: "Oracle Matcher 128x6 (86.0k params)"
+    oracle_prop: true
+    matcher_presets: [mlp-128x6]
+
+  prop-oracle-match-mlp-512x2:
+    note: "Oracle Matcher 512x2 (277k params)"
+    oracle_prop: true
+    matcher_presets: [mlp-512x2]
+
+  prop-oracle-match-mlp-512x4:
+    note: "Oracle Matcher 512x4 (802k params)"
+    oracle_prop: true
+    matcher_presets: [mlp-512x4]
+
+  prop-oracle-match-mlp-512x6:
+    note: "Oracle Matcher 512x6 (1.33M params)"
+    oracle_prop: true
+    matcher_presets: [mlp-512x6]

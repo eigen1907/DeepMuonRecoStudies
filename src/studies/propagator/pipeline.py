@@ -34,14 +34,14 @@ from studies.propagator.matchers import (
 )
 from studies.propagator.models import build_propagator
 from studies.propagator.physics import (
-    BARREL_Z_SCALE,
-    ENDCAP_R_SCALE,
     N_BARREL,
     N_SURFACES,
     SURFACE_NAMES,
     build_oracle_prop_outputs,
     encode_prop_targets,
+    load_track_outer_cyl_np,
     prop_h5_prefix,
+    wrap_angle_safe,
 )
 
 
@@ -99,49 +99,20 @@ def compute_global_strat_table(h5_path: Path, power: float = 0.5) -> np.ndarray:
     return table
 
 
-def lookup_strat_weights(trk7: np.ndarray, table: np.ndarray) -> np.ndarray:
+def lookup_strat_weights(ocyl7: np.ndarray, table: np.ndarray) -> np.ndarray:
     if np.allclose(table, 1.0):
-        return np.ones(len(trk7), dtype=np.float32)
-    pt = np.hypot(trk7[:, 0], trk7[:, 1])
-    abs_eta = np.abs(np.arcsinh(trk7[:, 2] / np.maximum(pt, 1e-4)))
+        return np.ones(len(ocyl7), dtype=np.float32)
+    pt = np.hypot(ocyl7[:, 3], ocyl7[:, 4])
+    abs_eta = np.abs(np.arcsinh(ocyl7[:, 5] / np.maximum(pt, 1e-4)))
     cell = np.digitize(pt, [1.0, 2.0, 4.0, 10.0, 30.0]) * 6 + np.digitize(abs_eta, [0.8, 1.2, 1.6, 2.0, 2.4])
     return table[cell]
 
 
-_SCALE2_CACHE: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
-
-
-def _get_scale2(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
-    key = (device, dtype)
-    t = _SCALE2_CACHE.get(key)
-    if t is None:
-        t = torch.cat(
-            [
-                torch.full((1, N_BARREL), BARREL_Z_SCALE, device=device, dtype=dtype),
-                torch.full((1, N_SURFACES - N_BARREL), ENDCAP_R_SCALE, device=device, dtype=dtype),
-            ],
-            dim=-1,
-        )
-        _SCALE2_CACHE[key] = t
-    return t
-
-
 def read_prop_chunk(f: h5py.File, t0: int, t1: int, *, include_labels: bool = True) -> dict[str, np.ndarray]:
     p_pref, pos_s = prop_h5_prefix(f)
-    trk7 = np.stack(
-        [
-            f["track_px"][t0:t1],
-            f["track_py"][t0:t1],
-            f["track_pz"][t0:t1],
-            f["track_vx"][t0:t1],
-            f["track_vy"][t0:t1],
-            f["track_vz"][t0:t1],
-            np.asarray(f["track_charge"][t0:t1], dtype=np.float32),
-        ],
-        axis=-1,
-    ).astype(np.float32, copy=False)
+    ocyl7 = load_track_outer_cyl_np(f, t0, t1)
     out = {
-        "trk7": trk7,
+        "ocyl7": ocyl7,
         "prop_valid": np.asarray(f[f"{p_pref}valid"][t0:t1]),
         "prop_x": np.asarray(f[f"{p_pref}{pos_s}x"][t0:t1]),
         "prop_y": np.asarray(f[f"{p_pref}{pos_s}y"][t0:t1]),
@@ -163,62 +134,41 @@ def propagator_loss(
     out: dict[str, torch.Tensor],
     tgt: dict[str, torch.Tensor],
     sample_w: torch.Tensor,
-    is_log_prob: bool,
+    is_log_prob: bool = False,
     w_reach: float = 2.0,
     w_pos: float = 0.15,
     w_dir: float = 15.0,
     w_err: float = 1.5,
-    w_p: float = 1.5,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Proven multi-task physical loss across all 10 surfaces (returns GPU scalar tensors; no CPU sync)."""
+    """4-term pure cylindrical physical loss across all 10 surfaces (returns GPU scalar tensors; no CPU sync)."""
     valid = tgt["valid"]
     w_trk = sample_w.unsqueeze(-1)
 
-    if is_log_prob:
-        log_p = out["reach_raw"].clamp(-20.0, -1e-6)
-        log_1mp = torch.log1p(-torch.exp(log_p).clamp(max=1.0 - 1e-6))
-        bce = -(valid * log_p + (1.0 - valid) * log_1mp)
-    else:
-        bce = F.binary_cross_entropy_with_logits(out["reach_raw"], valid, reduction="none")
+    bce = F.binary_cross_entropy_with_logits(out["reach_raw"], valid, reduction="none")
     loss_reach = (bce * w_trk).mean()
 
     vw = valid * w_trk
     vw_sum = vw.sum().clamp(min=1.0)
 
-    dc = out["cos_dphi"] - tgt["cos_dphi"]
-    ds = out["sin_dphi"] - tgt["sin_dphi"]
-    err_az_cm = tgt["r_eff"] * torch.sqrt(dc * dc + ds * ds + 1e-8)
-
-    scale2 = _get_scale2(vw.device, vw.dtype)
-    err_c2_cm = scale2 * torch.abs(out["coord2"] - tgt["coord2"])
+    err_phi_cm = tgt["r_eff"] * torch.abs(wrap_angle_safe(out["dphi"] - tgt["dphi"]))
+    err_rz_cm = torch.abs(out["r"] - tgt["r"]) + torch.abs(out["z"] - tgt["z"])
 
     loss_pos = (
-        F.smooth_l1_loss(err_az_cm, torch.zeros_like(err_az_cm), beta=2.0, reduction="none") * vw
-        + F.smooth_l1_loss(err_c2_cm, torch.zeros_like(err_c2_cm), beta=2.0, reduction="none") * vw
+        F.smooth_l1_loss(err_phi_cm, torch.zeros_like(err_phi_cm), beta=2.0, reduction="none") * vw
+        + F.smooth_l1_loss(err_rz_cm, torch.zeros_like(err_rz_cm), beta=2.0, reduction="none") * vw
     ).sum() / vw_sum
 
-    cos_dir = (out["u_r"] * tgt["u_r"] + out["u_phi"] * tgt["u_phi"] + out["u_z"] * tgt["u_z"]).clamp(-1.0, 1.0)
+    cos_dir = (out["d_r"] * tgt["d_r"] + out["d_phi"] * tgt["d_phi"] + out["d_z"] * tgt["d_z"]).clamp(-1.0, 1.0)
     loss_dir = ((1.0 - cos_dir) * vw).sum() / vw_sum
 
-    loss_eloss = (
-        F.smooth_l1_loss(out["log_p_ratio"], tgt["log_p_ratio"], beta=0.2, reduction="none") * vw
-    ).sum() / vw_sum
     loss_err = (
-        F.smooth_l1_loss(out["log_err1"], tgt["log_err1"], beta=0.2, reduction="none") * vw
-        + F.smooth_l1_loss(out["log_err2"], tgt["log_err2"], beta=0.2, reduction="none") * vw
-        + 0.5 * F.smooth_l1_loss(out["corr12"], tgt["corr12"], beta=0.2, reduction="none") * vw
+        F.smooth_l1_loss(out["log_err_phi"], tgt["log_err_phi"], beta=0.2, reduction="none") * vw
+        + F.smooth_l1_loss(out["log_err_rz"], tgt["log_err_rz"], beta=0.2, reduction="none") * vw
     ).sum() / vw_sum
 
     aux_loss = out.get("aux_loss", loss_reach.new_zeros(()))
-    total = (
-        w_reach * loss_reach
-        + w_pos * loss_pos
-        + w_dir * loss_dir
-        + w_p * loss_eloss
-        + w_err * loss_err
-        + aux_loss
-    )
-    pos_cm = ((err_az_cm + err_c2_cm) * vw).sum().detach() / vw_sum.detach()
+    total = w_reach * loss_reach + w_pos * loss_pos + w_dir * loss_dir + w_err * loss_err + aux_loss
+    pos_cm = ((err_phi_cm + err_rz_cm) * vw).sum().detach() / vw_sum.detach()
     return total, pos_cm
 
 
@@ -241,14 +191,14 @@ def evaluate_propagator_chunked(
         t_end = int(offs[n_evt])
         data = read_prop_chunk(f, 0, t_end)
 
-    n = len(data["trk7"])
+    n = len(data["ocyl7"])
     dist_all = np.empty((n, N_SURFACES), dtype=np.float32)
     valid_all = (data["prop_valid"] == 1)
     preach_all = np.empty((n, N_SURFACES), dtype=np.float32)
 
     for s in range(0, n, batch_size):
         e = min(s + batch_size, n)
-        trk = torch.from_numpy(data["trk7"][s:e]).to(device)
+        trk = torch.from_numpy(data["ocyl7"][s:e]).to(device)
         out = model(trk)
         dx = out["x"].cpu().numpy() - data["prop_x"][s:e]
         dy = out["y"].cpu().numpy() - data["prop_y"][s:e]
@@ -256,8 +206,8 @@ def evaluate_propagator_chunked(
         dist_all[s:e] = np.sqrt(dx * dx + dy * dy + dz * dz)
         preach_all[s:e] = out["p_reach"].cpu().numpy()
 
-    pt = np.hypot(data["trk7"][:, 0], data["trk7"][:, 1])
-    abs_eta = np.abs(np.arcsinh(data["trk7"][:, 2] / np.maximum(pt, 1e-4)))
+    pt = np.hypot(data["ocyl7"][:, 3], data["ocyl7"][:, 4])
+    abs_eta = np.abs(np.arcsinh(data["ocyl7"][:, 5] / np.maximum(pt, 1e-4)))
     is_truth = data["is_matched_muon"] == 1
 
     def reg(mask_t: np.ndarray, surf_slice=slice(None)) -> dict:
@@ -289,6 +239,8 @@ def evaluate_propagator_chunked(
     try:
         cpu_m = copy.deepcopy(model).cpu().eval()
         dummy = torch.randn(1350, 7)
+        dummy[:, 0] = dummy[:, 0].abs() * 30.0 + 40.0  # r ~ 40..100 cm
+        dummy[:, 3] = dummy[:, 3].abs() * 10.0 + 2.0   # p_r > 0
         dummy[:, 6] = 1.0
         for _ in range(3):
             cpu_m(dummy)
@@ -350,7 +302,7 @@ def train_propagator_chunked(
         v_offs = np.asarray(vf["track_offsets"][:], dtype=np.int64)
         v_evts = min(len(v_offs) - 1, 4000)
         val_raw = read_prop_chunk(vf, 0, int(v_offs[v_evts]), include_labels=False)
-    v_n = len(val_raw["trk7"])
+    v_n = len(val_raw["ocyl7"])
     v_stride = max(1, v_n // 300_000)
     v_idx = np.arange(0, v_n, v_stride)
     val_sub = {k: np.ascontiguousarray(v[v_idx]) for k, v in val_raw.items()}
@@ -360,9 +312,9 @@ def train_propagator_chunked(
     # Pre-encode validation batches once on CPU so every epoch only runs forward + loss
     val_batches: list[tuple[torch.Tensor, dict[str, torch.Tensor]]] = []
     with torch.no_grad():
-        for vs in range(0, len(val_sub["trk7"]), 16384):
-            ve = min(vs + 16384, len(val_sub["trk7"]))
-            v_trk = torch.from_numpy(val_sub["trk7"][vs:ve])
+        for vs in range(0, len(val_sub["ocyl7"]), 16384):
+            ve = min(vs + 16384, len(val_sub["ocyl7"]))
+            v_trk = torch.from_numpy(val_sub["ocyl7"][vs:ve])
             v_tgt = encode_prop_targets(
                 v_trk,
                 torch.from_numpy(val_sub["prop_valid"][vs:ve]),
@@ -393,7 +345,7 @@ def train_propagator_chunked(
     t_all = time.perf_counter()
 
     prop_keys = (
-        "trk7", "prop_valid", "prop_x", "prop_y", "prop_z",
+        "ocyl7", "prop_valid", "prop_x", "prop_y", "prop_z",
         "prop_px", "prop_py", "prop_pz", "prop_err_x", "prop_err_y", "prop_cov_xy",
     )
     block_sz = 1024
@@ -404,7 +356,7 @@ def train_propagator_chunked(
         t0, t1 = int(train_offs[ev0]), int(train_offs[ev1])
         with h5py.File(train_h5, "r") as tf:
             cd = read_prop_chunk(tf, t0, t1, include_labels=False)
-        cw = lookup_strat_weights(cd["trk7"], strat_table)
+        cw = lookup_strat_weights(cd["ocyl7"], strat_table)
         return cd, cw
 
     for ep in range(1, epochs + 1):
@@ -456,7 +408,7 @@ def train_propagator_chunked(
                         idx = perm_g[s : s + batch_size]
                         if idx.shape[0] < 256:
                             continue
-                        trk = sub_g["trk7"][idx]
+                        trk = sub_g["ocyl7"][idx]
                         sw = sub_g["sw"][idx]
                         tgt = encode_prop_targets(
                             trk,
@@ -521,6 +473,7 @@ def train_propagator_chunked(
             torch.save(
                 {
                     "arch": arch,
+                    "input_repr": getattr(model, "input_repr", "outer_cyl_alpha"),
                     "model_kwargs": model_kwargs,
                     "state_dict": model.state_dict(),
                     "val_loss": best_val,
@@ -597,33 +550,22 @@ def extract_split_features_memmap(
             t_s, t_e = int(trk_off[ev_s]), int(trk_off[ev_e])
             if prop_model is None:
                 raw_c = read_prop_chunk(hf, t_s, t_e)
-                trk7_c = raw_c["trk7"]
+                ocyl7_c = raw_c["ocyl7"]
                 y_mm[t_s:t_e] = raw_c["is_trk_muon"]
                 m_mm[t_s:t_e] = raw_c["is_matched_muon"]
             else:
                 raw_c = None
-                trk7_c = np.stack(
-                    [
-                        hf["track_px"][t_s:t_e],
-                        hf["track_py"][t_s:t_e],
-                        hf["track_pz"][t_s:t_e],
-                        hf["track_vx"][t_s:t_e],
-                        hf["track_vy"][t_s:t_e],
-                        hf["track_vz"][t_s:t_e],
-                        np.asarray(hf["track_charge"][t_s:t_e], dtype=np.float32),
-                    ],
-                    axis=-1,
-                ).astype(np.float32, copy=False)
+                ocyl7_c = load_track_outer_cyl_np(hf, t_s, t_e)
                 y_mm[t_s:t_e] = np.asarray(hf["track_is_trk_muon"][t_s:t_e], dtype=np.uint8)
                 m_mm[t_s:t_e] = np.asarray(hf["track_is_matched_muon"][t_s:t_e], dtype=np.int8)
 
             # Batch propagate (or convert Oracle CMSSW true) directly into GPU-resident buffers
             n_c = t_e - t_s
-            trk7_g = torch.from_numpy(trk7_c).to(device, non_blocking=True)
+            ocyl7_g = torch.from_numpy(ocyl7_c).to(device, non_blocking=True)
             p_cache_g = {k: torch.empty((n_c, N_SURFACES), device=device, dtype=torch.float32) for k in keys}
             for bs in range(0, n_c, prop_batch):
                 be = min(bs + prop_batch, n_c)
-                trk_b = trk7_g[bs:be]
+                trk_b = ocyl7_g[bs:be]
                 if prop_model is not None:
                     pout = prop_model(trk_b)
                 else:
@@ -643,7 +585,7 @@ def extract_split_features_memmap(
                     )
                 for k in keys:
                     p_cache_g[k][bs:be] = pout[k]
-            del raw_c, trk7_c
+            del raw_c, ocyl7_c
 
             d0, d1 = int(dt_off[ev_s]), int(dt_off[ev_e])
             c0, c1 = int(csc_off[ev_s]), int(csc_off[ev_e])
@@ -668,7 +610,7 @@ def extract_split_features_memmap(
                 lt0, lt1 = int(trk_off[ev]) - t_s, int(trk_off[ev + 1]) - t_s
                 if lt1 <= lt0:
                     continue
-                trk_t = trk7_g[lt0:lt1]
+                trk_mom = ocyl7_g[lt0:lt1, 3:6]
                 pout_e = {k: p_cache_g[k][lt0:lt1] for k in keys}
 
                 ld0, ld1 = int(dt_off[ev]) - d0, int(dt_off[ev + 1]) - d0
@@ -688,12 +630,12 @@ def extract_split_features_memmap(
                     ])
 
                 pair = compute_pair_geometry(pout_e, pos_t, dir_t, sub_t)
-                feats_g[lt0:lt1] = extract_competition_features(trk_t, pout_e, pair).to(torch.float16)
+                feats_g[lt0:lt1] = extract_competition_features(trk_mom, pout_e, pair).to(torch.float16)
                 tk_g[lt0:lt1] = score_topk_matcher(pair)
 
             feats_mm[t_s:t_e] = feats_g.cpu().numpy()
             tk_mm[t_s:t_e] = tk_g.cpu().numpy()
-            del trk7_g, p_cache_g, feats_g, tk_g, dt_pos_g, dt_dir_g, csc_pos_g, csc_dir_g, gem_pos_g, gem_dir_g
+            del ocyl7_g, p_cache_g, feats_g, tk_g, dt_pos_g, dt_dir_g, csc_pos_g, csc_dir_g, gem_pos_g, gem_dir_g
 
             if ev_e % 20000 == 0 or ev_e == n_evt:
                 print(
@@ -994,7 +936,7 @@ def main() -> int:
             shutil.copy2(args.resume_prop, prop_ckpt)
         prop_metrics = evaluate_propagator_chunked(prop_model, test_h5, device, max_events=5000)
     else:
-        loss_weights = {"w_reach": 2.0, "w_pos": args.w_pos, "w_dir": args.w_dir, "w_err": args.w_err, "w_p": 1.5}
+        loss_weights = {"w_reach": 2.0, "w_pos": args.w_pos, "w_dir": args.w_dir, "w_err": args.w_err}
         prop_model, prop_metrics = train_propagator_chunked(
             arch=args.arch,
             model_kwargs=model_kwargs,

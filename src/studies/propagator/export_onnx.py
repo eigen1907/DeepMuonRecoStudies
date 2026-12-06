@@ -26,6 +26,7 @@ from studies.propagator.matchers import (
     score_topk_matcher,
 )
 from studies.propagator.models import build_propagator
+from studies.propagator.physics import cartesian_to_cyl_track
 
 OBJECTS = ("tracker_track", "dt_segment", "csc_segment", "gem_segment")
 INPUT_NAMES = [name for obj in OBJECTS for name in (obj, f"{obj}_data_mask")]
@@ -69,7 +70,8 @@ class EndToEndPropagatorONNX(nn.Module):
             dim=0,
         )
 
-        pout = self.prop(trk7)
+        ocyl7 = cartesian_to_cyl_track(trk7)
+        pout = self.prop(ocyl7)
         pair = compute_pair_geometry(pout, seg[:, :3], seg[:, 3:6], seg_subdet, trk_mask=trk_mask, seg_mask=seg_mask)
 
         if self.matcher is None:

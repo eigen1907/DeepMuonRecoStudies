@@ -1,4 +1,4 @@
-"""All-Station Neural Surrogate Propagator (ResMLPPropagator)."""
+"""All-Station Cylindrical Neural Surrogate Propagator (ResMLPPropagator, D_outer_alpha)."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ from studies.propagator.physics import (
     N_BARREL,
     N_SURFACES,
     OUT_DIM,
-    TrackPhysicsFrontend,
+    OuterCylFrontend,
     decode_prop_outputs,
 )
 
@@ -30,34 +30,38 @@ class ResBlock(nn.Module):
 
 
 class ResMLPPropagator(nn.Module):
-    """Parallel 10-surface Pre-LN Residual MLP surrogate for SteppingHelixPropagator."""
+    """Parallel 10-surface Pre-LN Residual MLP surrogate (D_outer_alpha cylindrical representation).
+
+    Input:  ocyl7 [..., 7] = (r, phi, z, p_r, p_phi, p_z, q) from track_outer_*
+    Output: dict of [..., 10] tensors: (r, phi, z, d_r, d_phi, d_z, err_r, err_phi, err_z, p_reach) + Cartesian aliases.
+    """
 
     is_log_prob = False
+    input_repr = "outer_cyl_alpha"
 
     def __init__(self, hidden_dim: int = 128, num_blocks: int = 4, dropout: float = 0.0):
         super().__init__()
-        self.frontend = TrackPhysicsFrontend()
+        self.frontend = OuterCylFrontend()
         self.in_proj = nn.Linear(self.frontend.out_dim, hidden_dim)
         self.blocks = nn.ModuleList([ResBlock(hidden_dim, dropout) for _ in range(num_blocks)])
         self.out_norm = nn.LayerNorm(hidden_dim)
         self.head = nn.Linear(hidden_dim, N_SURFACES * OUT_DIM)
 
-        # Initialize (cos_dphi, sin_dphi) bias near (1, 0) and main surface direction near 1
+        # Initialize primary outward direction component near 1 (d_r for barrel, d_z for endcap)
         nn.init.zeros_(self.head.bias)
         with torch.no_grad():
             b = self.head.bias.view(N_SURFACES, OUT_DIM)
-            b[:, 1] = 1.0  # cos_dphi ~ 1
-            b[:N_BARREL, 4] = 1.0  # u_r ~ 1
-            b[N_BARREL:, 6] = 1.0  # u_z ~ 1
+            b[:N_BARREL, 3] = 1.0  # d_r ~ 1
+            b[N_BARREL:, 5] = 1.0  # d_z ~ 1
 
-    def forward(self, trk7: torch.Tensor) -> dict[str, torch.Tensor]:
-        feats, _, aux = self.frontend(trk7)
+    def forward(self, ocyl7: torch.Tensor) -> dict[str, torch.Tensor]:
+        feats, aux = self.frontend(ocyl7)
         h = self.in_proj(feats)
         for blk in self.blocks:
             h = blk(h)
-        raw = self.head(self.out_norm(h)).view(*trk7.shape[:-1], N_SURFACES, OUT_DIM)
-        out = decode_prop_outputs(raw, aux, is_log_prob=False)
-        out["aux_loss"] = trk7.new_zeros(())
+        raw = self.head(self.out_norm(h)).view(*ocyl7.shape[:-1], N_SURFACES, OUT_DIM)
+        out = decode_prop_outputs(raw, aux)
+        out["aux_loss"] = ocyl7.new_zeros(())
         return out
 
 

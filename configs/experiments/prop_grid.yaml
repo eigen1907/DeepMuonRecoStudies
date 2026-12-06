@@ -1,9 +1,12 @@
-# Stage 1 Propagator-only 3x3 Architecture Scaling Grid:
-#   ResMLP width in {32, 128, 512} x depth in {2, 4, 6} (9 independent GPU jobs).
-# Pure CMS SteppingHelixPropagator physics supervision; Stage 2 matcher is decoupled.
+# Stage 1 Propagator-only Scaling Grid (D_outer_alpha unified cylindrical representation):
+#   Baseline: 128x4
+#   Grid:     {16, 64, 256} x {2, 4, 8}  (10 independent GPU jobs total)
+# Input:  track_outer_* cylindrical (r, phi, z, p_r, p_phi, p_z, q)
+# Output: 10-station cylindrical    (r, phi, z, d_r, d_phi, d_z, err_r, err_phi, err_z, p_reach)
+# Pure CMS SteppingHelixPropagator supervision (dropout=0.0 on 210M tracks); Stage 2 matcher is decoupled.
 
 family: propagator
-description: "3x3 ResMLP Propagator-only grid ({32,128,512}x{2,4,6})"
+description: "D_outer_alpha ResMLP Propagator baseline (128x4) + {16,64,256}x{2,4,8} grid (10 jobs)"
 
 condor:
   flavour: tomorrow
@@ -13,85 +16,92 @@ condor:
   disk: 185GB
 
 runs:
-  prop-resmlp-32x2:
-    note: "Prop-only ResMLP 32x2 (9.3k params, 36 KB)"
-    arch: resmlp
-    prop_only: true
-    hidden_dim: 32
-    num_blocks: 2
-    prop_epochs: 12
-    prop_lr: 4.0e-3
-
-  prop-resmlp-32x4:
-    note: "Prop-only ResMLP 32x4 (13.7k params, 53 KB)"
-    arch: resmlp
-    prop_only: true
-    hidden_dim: 32
-    num_blocks: 4
-    prop_epochs: 12
-    prop_lr: 3.5e-3
-
-  prop-resmlp-32x6:
-    note: "Prop-only ResMLP 32x6 (18.0k params, 70 KB)"
-    arch: resmlp
-    prop_only: true
-    hidden_dim: 32
-    num_blocks: 6
-    prop_epochs: 12
-    prop_lr: 3.0e-3
-
-  prop-resmlp-128x2:
-    note: "Prop-only ResMLP 128x2 (86.1k params, 336 KB)"
-    arch: resmlp
-    prop_only: true
-    hidden_dim: 128
-    num_blocks: 2
-    prop_epochs: 12
-    prop_lr: 2.5e-3
-
   prop-resmlp-128x4:
-    note: "Prop-only ResMLP 128x4 (152.7k params, 596 KB)"
+    note: "Baseline D_outer_alpha ResMLP 128x4 (149k params)"
     arch: resmlp
     prop_only: true
     hidden_dim: 128
     num_blocks: 4
-    prop_epochs: 12
+    prop_epochs: 16
     prop_lr: 2.0e-3
 
-  prop-resmlp-128x6:
-    note: "Prop-only ResMLP 128x6 (219.2k params, 856 KB)"
+  prop-resmlp-16x2:
+    note: "Ultra-light D_outer_alpha ResMLP 16x2 (3.2k params)"
     arch: resmlp
     prop_only: true
-    hidden_dim: 128
-    num_blocks: 6
-    prop_epochs: 14
+    hidden_dim: 16
+    num_blocks: 2
+    prop_epochs: 16
+    prop_lr: 5.0e-3
+
+  prop-resmlp-16x4:
+    note: "Ultra-light D_outer_alpha ResMLP 16x4 (4.3k params)"
+    arch: resmlp
+    prop_only: true
+    hidden_dim: 16
+    num_blocks: 4
+    prop_epochs: 16
+    prop_lr: 4.0e-3
+
+  prop-resmlp-16x8:
+    note: "Ultra-light D_outer_alpha ResMLP 16x8 (6.6k params)"
+    arch: resmlp
+    prop_only: true
+    hidden_dim: 16
+    num_blocks: 8
+    prop_epochs: 16
+    prop_lr: 3.0e-3
+
+  prop-resmlp-64x2:
+    note: "Compact D_outer_alpha ResMLP 64x2 (25k params)"
+    arch: resmlp
+    prop_only: true
+    hidden_dim: 64
+    num_blocks: 2
+    prop_epochs: 16
+    prop_lr: 3.5e-3
+
+  prop-resmlp-64x4:
+    note: "Compact D_outer_alpha ResMLP 64x4 (42k params)"
+    arch: resmlp
+    prop_only: true
+    hidden_dim: 64
+    num_blocks: 4
+    prop_epochs: 16
+    prop_lr: 3.0e-3
+
+  prop-resmlp-64x8:
+    note: "Compact D_outer_alpha ResMLP 64x8 (75k params)"
+    arch: resmlp
+    prop_only: true
+    hidden_dim: 64
+    num_blocks: 8
+    prop_epochs: 16
+    prop_lr: 2.0e-3
+
+  prop-resmlp-256x2:
+    note: "High-capacity D_outer_alpha ResMLP 256x2 (297k params)"
+    arch: resmlp
+    prop_only: true
+    hidden_dim: 256
+    num_blocks: 2
+    prop_epochs: 16
+    prop_lr: 2.0e-3
+
+  prop-resmlp-256x4:
+    note: "High-capacity D_outer_alpha ResMLP 256x4 (562k params)"
+    arch: resmlp
+    prop_only: true
+    hidden_dim: 256
+    num_blocks: 4
+    prop_epochs: 16
     prop_lr: 1.5e-3
 
-  prop-resmlp-512x2:
-    note: "Prop-only ResMLP 512x2 (1.13M params, 4.4 MB)"
+  prop-resmlp-256x8:
+    note: "High-capacity D_outer_alpha ResMLP 256x8 (1.09M params)"
     arch: resmlp
     prop_only: true
-    hidden_dim: 512
-    num_blocks: 2
-    prop_epochs: 14
-    prop_lr: 1.2e-3
-
-  prop-resmlp-512x4:
-    note: "Prop-only ResMLP 512x4 (2.18M params, 8.5 MB)"
-    arch: resmlp
-    prop_only: true
-    hidden_dim: 512
-    num_blocks: 4
-    dropout: 0.05
-    prop_epochs: 14
+    hidden_dim: 256
+    num_blocks: 8
+    prop_epochs: 16
     prop_lr: 1.0e-3
-
-  prop-resmlp-512x6:
-    note: "Prop-only ResMLP 512x6 (3.24M params, 12.6 MB)"
-    arch: resmlp
-    prop_only: true
-    hidden_dim: 512
-    num_blocks: 6
-    dropout: 0.05
-    prop_epochs: 14
-    prop_lr: 8.0e-4

@@ -3,17 +3,16 @@
 
 Single-model layout under 06_eval_model/<dataset>/<model>/ (all single-panel 10x8 CMS style, no titles):
   ├── prop_metrics.json
-  ├── 01_residuals/
+  ├── 01_residuals/                    (exact 10 unified cylindrical variables)
   │   ├── reach.png                  (p_reach score dist: CMSSW valid=1 vs valid=0)
-  │   ├── pos_bend.png               (Bending Delta(r*phi) [cm])
-  │   ├── pos_nonbend.png            (Non-bending Delta z / Delta r [cm])
-  │   ├── dir_{ur,uphi,uz}.png       (Local unit-direction residuals)
-  │   ├── eloss.png                  (Delta log(p_surf / p0))
-  │   ├── err1.png / err2.png        (log(sigma_pred / sigma_true))
-  │   └── corr12.png                 (Delta rho_12)
+  │   ├── pos_r.png                  (Endcap radial residual Delta r [cm])
+  │   ├── pos_phi.png                (Bending residual r*Delta phi [cm])
+  │   ├── pos_z.png                  (Barrel longitudinal residual Delta z [cm])
+  │   ├── dir_dr.png / dir_dphi.png / dir_dz.png  (Cylindrical unit-direction residuals)
+  │   └── err_r.png / err_phi.png / err_z.png     (log(err_pred / err_true))
   ├── 02_pred_vs_true/
   │   ├── dphi.png / barrel_z.png / endcap_r.png
-  │   └── eloss.png / err1.png / err2.png / corr12.png
+  │   └── err_r.png / err_phi.png / err_z.png
   └── 03_detector_view/
       ├── station_position.png       (MB1..ME4 bending & non-bending median / p95)
       ├── station_direction.png      (MB1..ME4 angular error Delta theta [mrad])
@@ -58,14 +57,14 @@ from studies.propagator.matchers import compute_pair_geometry, score_topk_matche
 from studies.propagator.models import build_propagator
 from studies.propagator.physics import (
     BARREL_RADII,
-    BARREL_Z_SCALE,
     ENDCAP_ABS_Z,
-    ENDCAP_R_SCALE,
     N_BARREL,
     N_SURFACES,
     SURFACE_NAMES,
     encode_prop_targets,
+    load_track_outer_cyl_np,
     prop_h5_prefix,
+    wrap_angle_safe,
 )
 
 plt.style.use(hep.style.CMS)
@@ -78,17 +77,17 @@ CMS_PURPLE = "#964a8b"
 CMS_GREEN = "#2f855a"
 CMS_GRAY = "#9c9ca1"
 
-# (key, x-axis label, filename, (lo, hi)) — tight, physics-scaled ranges with ZERO np.clip spikes
+# (key, x-axis label, filename, (lo, hi)) — 9 continuous cylindrical targets + reach.png = 10 total
 RES_SPECS: list[tuple[str, str, str, tuple[float, float]]] = [
-    ("pos_bend", r"Bending Residual $\Delta(r\phi)$ [cm]", "pos_bend.png", (-5.0, 5.0)),
-    ("pos_nonbend", r"Non-bending $\Delta z$ (B) / $\Delta r$ (E) [cm]", "pos_nonbend.png", (-6.0, 6.0)),
-    ("dir_ur", r"Direction Residual $\Delta u_r$", "dir_ur.png", (-0.06, 0.06)),
-    ("dir_uphi", r"Direction Residual $\Delta u_\phi$", "dir_uphi.png", (-0.06, 0.06)),
-    ("dir_uz", r"Direction Residual $\Delta u_z$", "dir_uz.png", (-0.03, 0.03)),
-    ("eloss", r"Energy Loss $\Delta \log(p_{\mathrm{surf}}/p_0)$", "eloss.png", (-0.15, 0.15)),
-    ("err1", r"Bending $\log(\sigma_{1,\mathrm{pred}}/\sigma_{1,\mathrm{true}})$", "err1.png", (-0.35, 0.35)),
-    ("err2", r"Non-bending $\log(\sigma_{2,\mathrm{pred}}/\sigma_{2,\mathrm{true}})$", "err2.png", (-0.30, 0.30)),
-    ("corr12", r"Correlation Residual $\Delta \rho_{12}$", "corr12.png", (-0.25, 0.25)),
+    ("pos_r", r"Endcap Radial Residual $\Delta r$ [cm]", "pos_r.png", (-6.0, 6.0)),
+    ("pos_phi", r"Azimuthal Residual $r\,\Delta\phi$ [cm]", "pos_phi.png", (-5.0, 5.0)),
+    ("pos_z", r"Barrel Residual $\Delta z$ [cm]", "pos_z.png", (-6.0, 6.0)),
+    ("dir_dr", r"Direction Residual $\Delta d_r$", "dir_dr.png", (-0.06, 0.06)),
+    ("dir_dphi", r"Direction Residual $\Delta d_\phi$", "dir_dphi.png", (-0.06, 0.06)),
+    ("dir_dz", r"Direction Residual $\Delta d_z$", "dir_dz.png", (-0.03, 0.03)),
+    ("err_r", r"Endcap $\log(\mathrm{err}_{r,\mathrm{pred}}/\mathrm{err}_{r,\mathrm{true}})$", "err_r.png", (-0.30, 0.30)),
+    ("err_phi", r"Azimuthal $\log(\mathrm{err}_{\phi,\mathrm{pred}}/\mathrm{err}_{\phi,\mathrm{true}})$", "err_phi.png", (-0.35, 0.35)),
+    ("err_z", r"Barrel $\log(\mathrm{err}_{z,\mathrm{pred}}/\mathrm{err}_{z,\mathrm{true}})$", "err_z.png", (-0.30, 0.30)),
 ]
 
 
@@ -105,6 +104,8 @@ def _benchmark_cpu_1thread(model: torch.nn.Module, n_tracks: int = 1350) -> floa
     try:
         cpu_m = copy.deepcopy(model).cpu().eval()
         dummy = torch.randn(n_tracks, 7)
+        dummy[:, 0] = dummy[:, 0].abs() * 30.0 + 40.0
+        dummy[:, 3] = dummy[:, 3].abs() * 10.0 + 2.0
         dummy[:, 6] = 1.0
         with torch.no_grad():
             for _ in range(3):
@@ -168,7 +169,7 @@ def evaluate_single_propagator(
     reach_valid_all: list[np.ndarray] = []
     reach_invalid_all: list[np.ndarray] = []
 
-    pvt_keys = ("dphi", "barrel_z", "endcap_r", "eloss", "log10_err1", "log10_err2", "corr12")
+    pvt_keys = ("dphi", "barrel_z", "endcap_r", "log10_err_r", "log10_err_phi", "log10_err_z")
     pvt_true: dict[str, list[np.ndarray]] = {k: [] for k in pvt_keys}
     pvt_pred: dict[str, list[np.ndarray]] = {k: [] for k in pvt_keys}
 
@@ -214,18 +215,7 @@ def evaluate_single_propagator(
             if t1 <= t0:
                 continue
 
-            trk7_np = np.stack(
-                [
-                    f["track_px"][t0:t1],
-                    f["track_py"][t0:t1],
-                    f["track_pz"][t0:t1],
-                    f["track_vx"][t0:t1],
-                    f["track_vy"][t0:t1],
-                    f["track_vz"][t0:t1],
-                    np.asarray(f["track_charge"][t0:t1], dtype=np.float32),
-                ],
-                axis=-1,
-            ).astype(np.float32)
+            ocyl7_np = load_track_outer_cyl_np(f, t0, t1)
             y_mu = np.asarray(f["track_is_trk_muon"][t0:t1], dtype=bool)
             y_truth = np.asarray(f["track_is_matched_muon"][t0:t1], dtype=np.int8) == 1
 
@@ -245,21 +235,21 @@ def evaluate_single_propagator(
             n_c = t1 - t0
             total_tracks += n_c
 
-            trk7_g = torch.from_numpy(trk7_np).to(device)
+            ocyl7_g = torch.from_numpy(ocyl7_np).to(device)
             p_keys = (
-                "p_reach", "cos_dphi", "sin_dphi", "coord2",
-                "u_r", "u_phi", "u_z", "log_p_ratio", "log_err1", "log_err2", "corr12",
-                "x", "y", "z", "dir_x", "dir_y", "dir_z", "err1", "err2",
+                "p_reach", "r", "phi", "z", "dphi",
+                "d_r", "d_phi", "d_z", "log_err_phi", "log_err_rz",
+                "x", "y", "dir_x", "dir_y", "dir_z", "err1", "err2",
             )
             pred_g = {k: torch.empty((n_c, N_SURFACES), device=device, dtype=torch.float32) for k in p_keys}
             for bs in range(0, n_c, 32768):
                 be = min(bs + 32768, n_c)
-                pout = model(trk7_g[bs:be])
+                pout = model(ocyl7_g[bs:be])
                 for k in p_keys:
                     pred_g[k][bs:be] = pout[k]
 
             tgt_g = encode_prop_targets(
-                trk7_g,
+                ocyl7_g,
                 torch.from_numpy(raw_np["prop_valid"]).to(device),
                 torch.from_numpy(raw_np["prop_x"]).to(device),
                 torch.from_numpy(raw_np["prop_y"]).to(device),
@@ -283,23 +273,22 @@ def evaluate_single_propagator(
                 (pred_g["x"] - px_t) ** 2 + (pred_g["y"] - py_t) ** 2 + (pred_g["z"] - pz_t) ** 2 + 1e-12
             ).cpu().numpy()
 
-            r_t = torch.sqrt(px_t * px_t + py_t * py_t + 1e-8)
-            r_p = torch.sqrt(pred_g["x"] ** 2 + pred_g["y"] ** 2 + 1e-8)
-            dphi_res = torch.remainder(
-                torch.atan2(pred_g["y"], pred_g["x"]) - torch.atan2(py_t, px_t) + math.pi, 2.0 * math.pi
-            ) - math.pi
+            dphi_res = wrap_angle_safe(pred_g["phi"] - tgt_g["phi"])
+            pos_phi_np = (tgt_g["r_eff"] * dphi_res).cpu().numpy()
+            pos_r_np = (pred_g["r"] - tgt_g["r"]).cpu().numpy()
+            pos_z_np = (pred_g["z"] - tgt_g["z"]).cpu().numpy()
+            pos_nonb_np = np.concatenate([pos_z_np[:, :N_BARREL], pos_r_np[:, N_BARREL:]], axis=-1)
+            log_erz_diff = (pred_g["log_err_rz"] - tgt_g["log_err_rz"]).cpu().numpy()
             res_map = {
-                "pos_bend": (r_t * dphi_res).cpu().numpy(),
-                "pos_nonbend": torch.cat(
-                    [pred_g["z"][:, :N_BARREL] - pz_t[:, :N_BARREL], r_p[:, N_BARREL:] - r_t[:, N_BARREL:]], dim=-1
-                ).cpu().numpy(),
-                "dir_ur": (pred_g["u_r"] - tgt_g["u_r"]).cpu().numpy(),
-                "dir_uphi": (pred_g["u_phi"] - tgt_g["u_phi"]).cpu().numpy(),
-                "dir_uz": (pred_g["u_z"] - tgt_g["u_z"]).cpu().numpy(),
-                "eloss": (pred_g["log_p_ratio"] - tgt_g["log_p_ratio"]).cpu().numpy(),
-                "err1": (pred_g["log_err1"] - tgt_g["log_err1"]).cpu().numpy(),
-                "err2": (pred_g["log_err2"] - tgt_g["log_err2"]).cpu().numpy(),
-                "corr12": (pred_g["corr12"] - tgt_g["corr12"]).cpu().numpy(),
+                "pos_r": pos_r_np,
+                "pos_phi": pos_phi_np,
+                "pos_z": pos_z_np,
+                "dir_dr": (pred_g["d_r"] - tgt_g["d_r"]).cpu().numpy(),
+                "dir_dphi": (pred_g["d_phi"] - tgt_g["d_phi"]).cpu().numpy(),
+                "dir_dz": (pred_g["d_z"] - tgt_g["d_z"]).cpu().numpy(),
+                "err_r": log_erz_diff,
+                "err_phi": (pred_g["log_err_phi"] - tgt_g["log_err_phi"]).cpu().numpy(),
+                "err_z": log_erz_diff,
             }
 
             p_norm = torch.sqrt(ppx_t * ppx_t + ppy_t * ppy_t + ppz_t * ppz_t + 1e-8)
@@ -312,62 +301,74 @@ def evaluate_single_propagator(
 
             p_reach_np = pred_g["p_reach"].cpu().numpy()
             valid_np = raw_np["prop_valid"]
+            valid_b = np.zeros_like(valid_np)
+            valid_b[:, :N_BARREL] = valid_np[:, :N_BARREL]
+            valid_e = np.zeros_like(valid_np)
+            valid_e[:, N_BARREL:] = valid_np[:, N_BARREL:]
+
+            def _mask_for(key: str, base: np.ndarray) -> np.ndarray:
+                if key in ("pos_z", "err_z"):
+                    return base & valid_b
+                if key in ("pos_r", "err_r"):
+                    return base & valid_e
+                return base
 
             vm_surf = valid_np & y_truth[:, None]
             if np.any(vm_surf):
                 for k in res_map:
-                    res_mu[k].append(res_map[k][vm_surf])
+                    mk = _mask_for(k, vm_surf)
+                    if np.any(mk):
+                        res_mu[k].append(res_map[k][mk])
                 ang_mu_all_list.append(ang_mrad[vm_surf])
 
             valid_flat = np.flatnonzero(valid_np.ravel())
             if len(valid_flat):
                 take = valid_flat if len(valid_flat) <= 50000 else rng.choice(valid_flat, size=50000, replace=False)
-                for k in res_map:
-                    res_all[k].append(res_map[k].ravel()[take])
                 reach_valid_all.append(p_reach_np.ravel()[take])
+                for k in res_map:
+                    mk_flat = np.flatnonzero(_mask_for(k, valid_np).ravel())
+                    if len(mk_flat):
+                        tk = mk_flat if len(mk_flat) <= 50000 else rng.choice(mk_flat, size=50000, replace=False)
+                        res_all[k].append(res_map[k].ravel()[tk])
             inv_flat = np.flatnonzero((~valid_np).ravel())
             if len(inv_flat):
                 take_i = inv_flat if len(inv_flat) <= 50000 else rng.choice(inv_flat, size=50000, replace=False)
                 reach_invalid_all.append(p_reach_np.ravel()[take_i])
 
-            # Pred-vs-True 2D samples (separate Barrel z & Endcap r!)
+            # Pred-vs-True 2D samples (clean cylindrical quantities)
             if ev0 < 1500 and len(valid_flat):
                 take_p = valid_flat if len(valid_flat) <= 40000 else rng.choice(valid_flat, size=40000, replace=False)
-                dphi_t = torch.atan2(tgt_g["sin_dphi"], tgt_g["cos_dphi"]).cpu().numpy()
-                dphi_p = torch.atan2(pred_g["sin_dphi"], pred_g["cos_dphi"]).cpu().numpy()
-                pvt_true["dphi"].append(dphi_t.ravel()[take_p])
-                pvt_pred["dphi"].append(dphi_p.ravel()[take_p])
-                pvt_true["eloss"].append(tgt_g["log_p_ratio"].cpu().numpy().ravel()[take_p])
-                pvt_pred["eloss"].append(pred_g["log_p_ratio"].cpu().numpy().ravel()[take_p])
                 ln10 = math.log(10.0)
-                pvt_true["log10_err1"].append((tgt_g["log_err1"].cpu().numpy() / ln10).ravel()[take_p])
-                pvt_pred["log10_err1"].append((pred_g["log_err1"].cpu().numpy() / ln10).ravel()[take_p])
-                pvt_true["log10_err2"].append((tgt_g["log_err2"].cpu().numpy() / ln10).ravel()[take_p])
-                pvt_pred["log10_err2"].append((pred_g["log_err2"].cpu().numpy() / ln10).ravel()[take_p])
-                pvt_true["corr12"].append(tgt_g["corr12"].cpu().numpy().ravel()[take_p])
-                pvt_pred["corr12"].append(pred_g["corr12"].cpu().numpy().ravel()[take_p])
+                pvt_true["dphi"].append(tgt_g["dphi"].cpu().numpy().ravel()[take_p])
+                pvt_pred["dphi"].append(pred_g["dphi"].cpu().numpy().ravel()[take_p])
+                pvt_true["log10_err_phi"].append((tgt_g["log_err_phi"].cpu().numpy() / ln10).ravel()[take_p])
+                pvt_pred["log10_err_phi"].append((pred_g["log_err_phi"].cpu().numpy() / ln10).ravel()[take_p])
 
                 vb = valid_np[:, :N_BARREL]
                 if np.any(vb):
-                    c2_b_t = (tgt_g["coord2"][:, :N_BARREL].cpu().numpy() * BARREL_Z_SCALE)[vb]
-                    c2_b_p = (pred_g["coord2"][:, :N_BARREL].cpu().numpy() * BARREL_Z_SCALE)[vb]
-                    pvt_true["barrel_z"].append(c2_b_t)
-                    pvt_pred["barrel_z"].append(c2_b_p)
+                    pvt_true["barrel_z"].append(tgt_g["z"][:, :N_BARREL].cpu().numpy()[vb])
+                    pvt_pred["barrel_z"].append(pred_g["z"][:, :N_BARREL].cpu().numpy()[vb])
+                    pvt_true["log10_err_z"].append((tgt_g["log_err_rz"][:, :N_BARREL].cpu().numpy() / ln10)[vb])
+                    pvt_pred["log10_err_z"].append((pred_g["log_err_rz"][:, :N_BARREL].cpu().numpy() / ln10)[vb])
                 ve = valid_np[:, N_BARREL:]
                 if np.any(ve):
-                    c2_e_t = (tgt_g["coord2"][:, N_BARREL:].cpu().numpy() * ENDCAP_R_SCALE)[ve]
-                    c2_e_p = (pred_g["coord2"][:, N_BARREL:].cpu().numpy() * ENDCAP_R_SCALE)[ve]
-                    if len(c2_e_t) > 40000:
-                        sel_e = rng.choice(len(c2_e_t), size=40000, replace=False)
-                        c2_e_t, c2_e_p = c2_e_t[sel_e], c2_e_p[sel_e]
-                    pvt_true["endcap_r"].append(c2_e_t)
-                    pvt_pred["endcap_r"].append(c2_e_p)
+                    r_e_t = tgt_g["r"][:, N_BARREL:].cpu().numpy()[ve]
+                    r_e_p = pred_g["r"][:, N_BARREL:].cpu().numpy()[ve]
+                    er_t = (tgt_g["log_err_rz"][:, N_BARREL:].cpu().numpy() / ln10)[ve]
+                    er_p = (pred_g["log_err_rz"][:, N_BARREL:].cpu().numpy() / ln10)[ve]
+                    if len(r_e_t) > 40000:
+                        sel_e = rng.choice(len(r_e_t), size=40000, replace=False)
+                        r_e_t, r_e_p, er_t, er_p = r_e_t[sel_e], r_e_p[sel_e], er_t[sel_e], er_p[sel_e]
+                    pvt_true["endcap_r"].append(r_e_t)
+                    pvt_pred["endcap_r"].append(r_e_p)
+                    pvt_true["log10_err_r"].append(er_t)
+                    pvt_pred["log10_err_r"].append(er_p)
 
             for s in range(N_SURFACES):
                 vm = valid_np[:, s] & y_truth
                 if np.any(vm):
-                    bend_st_mu[s].append(np.abs(res_map["pos_bend"][vm, s]))
-                    nonb_st_mu[s].append(np.abs(res_map["pos_nonbend"][vm, s]))
+                    bend_st_mu[s].append(np.abs(pos_phi_np[vm, s]))
+                    nonb_st_mu[s].append(np.abs(pos_nonb_np[vm, s]))
                     dist_st_mu[s].append(dist_3d[vm, s])
                     ang_st_mu[s].append(ang_mrad[vm, s])
 
@@ -376,8 +377,8 @@ def evaluate_single_propagator(
             mono_viol_b += int(np.count_nonzero((np.diff(p_reach_np[:, :N_BARREL], axis=1) > 1e-4).any(axis=1)))
             mono_viol_e += int(np.count_nonzero((np.diff(p_reach_np[:, N_BARREL:], axis=1) > 1e-4).any(axis=1)))
 
-            pt_np = np.hypot(trk7_np[:, 0], trk7_np[:, 1])
-            abs_eta_np = np.abs(np.arcsinh(trk7_np[:, 2] / np.maximum(pt_np, 1e-6)))
+            pt_np = np.hypot(ocyl7_np[:, 3], ocyl7_np[:, 4])
+            abs_eta_np = np.abs(np.arcsinh(ocyl7_np[:, 5] / np.maximum(pt_np, 1e-6)))
             ov_mask = valid_np & ((abs_eta_np >= 0.8) & (abs_eta_np <= 1.6))[:, None]
             if np.any(ov_mask):
                 ov_vals = dist_3d[ov_mask]
@@ -436,7 +437,7 @@ def evaluate_single_propagator(
                         best_event_display = {
                             "event_idx": ei,
                             "pt": pt_np[ta:tb][mt],
-                            "eta": np.arcsinh(trk7_np[ta:tb][mt, 2] / np.maximum(pt_np[ta:tb][mt], 1e-4)),
+                            "eta": np.arcsinh(ocyl7_np[ta:tb][mt, 5] / np.maximum(pt_np[ta:tb][mt], 1e-4)),
                             "valid": v_mt,
                             "true_xyz": np.stack([raw_np["prop_x"][ta:tb][mt], raw_np["prop_y"][ta:tb][mt], raw_np["prop_z"][ta:tb][mt]], axis=-1),
                             "pred_xyz": np.stack([pred_x_np[ta:tb][mt], pred_y_np[ta:tb][mt], pred_z_np[ta:tb][mt]], axis=-1),
@@ -546,8 +547,9 @@ def evaluate_single_propagator(
         "topk_2d": topk_stats,
         "residuals_truth_mu": residual_summary,
         "overlay_hists": {
-            "pos_bend": _hist_payload(res_mu_c["pos_bend"], -5.0, 5.0, 80),
-            "pos_nonbend": _hist_payload(res_mu_c["pos_nonbend"], -6.0, 6.0, 80),
+            "pos_phi": _hist_payload(res_mu_c["pos_phi"], -5.0, 5.0, 80),
+            "pos_r": _hist_payload(res_mu_c["pos_r"], -6.0, 6.0, 80),
+            "pos_z": _hist_payload(res_mu_c["pos_z"], -6.0, 6.0, 80),
             "ang_mrad": _hist_payload(ang_mu_all, 0.0, 35.0, 70),
         },
         "per_station": per_station,
@@ -655,10 +657,9 @@ def plot_single_propagator(
         ("dphi", r"$\Delta\phi$ [rad]", "dphi.png", (-1.6, 1.6)),
         ("barrel_z", r"Barrel $z$ [cm]", "barrel_z.png", (-720.0, 720.0)),
         ("endcap_r", r"Endcap $r$ [cm]", "endcap_r.png", (20.0, 500.0)),
-        ("eloss", r"$\log(p_{\mathrm{surf}}/p_0)$", "eloss.png", (-2.5, 0.2)),
-        ("log10_err1", r"$\log_{10}(\sigma_1\ [\mathrm{cm}])$", "err1.png", (-0.4, 2.0)),
-        ("log10_err2", r"$\log_{10}(\sigma_2\ [\mathrm{cm}])$", "err2.png", (-0.4, 2.0)),
-        ("corr12", r"$\rho_{12}$", "corr12.png", (-1.0, 1.0)),
+        ("log10_err_r", r"Endcap $\log_{10}(\mathrm{err}_r\ [\mathrm{cm}])$", "err_r.png", (-0.4, 2.0)),
+        ("log10_err_phi", r"Azimuthal $\log_{10}(\mathrm{err}_\phi\ [\mathrm{cm}])$", "err_phi.png", (-0.4, 2.0)),
+        ("log10_err_z", r"Barrel $\log_{10}(\mathrm{err}_z\ [\mathrm{cm}])$", "err_z.png", (-0.4, 2.0)),
     ]
     for k, label, fname, (lo, hi) in pvt_specs:
         t_v, p_v = arr["pvt_true"][k], arr["pvt_pred"][k]
@@ -913,8 +914,9 @@ def plot_grid_summary(
     # 4. Individual residual overlays across grid models
     cmap_l = plt.get_cmap("tab10")
     for okey, xlabel, fname in (
-        ("pos_bend", r"Bending Residual $\Delta(r\phi)$ [cm]", "overlay_pos_bend.png"),
-        ("pos_nonbend", r"Non-bending Residual $\Delta z$ (B) / $\Delta r$ (E) [cm]", "overlay_pos_nonbend.png"),
+        ("pos_phi", r"Azimuthal Residual $r\,\Delta\phi$ [cm]", "overlay_pos_phi.png"),
+        ("pos_r", r"Endcap Radial Residual $\Delta r$ [cm]", "overlay_pos_r.png"),
+        ("pos_z", r"Barrel Longitudinal Residual $\Delta z$ [cm]", "overlay_pos_z.png"),
         ("ang_mrad", r"Direction Error $\Delta\theta$ [mrad]", "overlay_ang.png"),
     ):
         fig, ax = plt.subplots(figsize=(10, 8))

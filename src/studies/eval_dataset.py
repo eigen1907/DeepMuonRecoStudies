@@ -309,13 +309,12 @@ def plot_prop_targets(
     import torch
     from studies.propagator.matchers import compute_pair_geometry
     from studies.propagator.physics import (
-        BARREL_Z_SCALE,
-        ENDCAP_R_SCALE,
         N_BARREL,
         N_SURFACES,
         SURFACE_NAMES,
         build_oracle_prop_outputs,
         encode_prop_targets,
+        load_track_outer_cyl_np,
         prop_h5_prefix,
     )
 
@@ -337,18 +336,7 @@ def plot_prop_targets(
         if t_end == 0:
             return
 
-        trk7 = np.stack(
-            [
-                f["track_px"][:t_end],
-                f["track_py"][:t_end],
-                f["track_pz"][:t_end],
-                f["track_vx"][:t_end],
-                f["track_vy"][:t_end],
-                f["track_vz"][:t_end],
-                np.asarray(f["track_charge"][:t_end], dtype=np.float32),
-            ],
-            axis=-1,
-        ).astype(np.float32)
+        ocyl7 = load_track_outer_cyl_np(f, 0, t_end)
         y_trk_mu = np.asarray(f["track_is_trk_muon"][:t_end], dtype=bool)
         has_truth = "track_is_matched_muon" in f and not data
         y_truth = (np.asarray(f["track_is_matched_muon"][:t_end], dtype=np.int8) == 1) if has_truth else np.zeros(t_end, dtype=bool)
@@ -382,7 +370,7 @@ def plot_prop_targets(
     out_dir.mkdir(parents=True, exist_ok=True)
 
     with torch.no_grad():
-        trk_t = torch.from_numpy(trk7)
+        trk_t = torch.from_numpy(ocyl7)
         tgt = encode_prop_targets(
             trk_t,
             torch.from_numpy(pv),
@@ -438,16 +426,16 @@ def plot_prop_targets(
             if np.any(~ev_mu):
                 min_d2d_bg.append(md[~ev_mu])
 
-    pt = np.hypot(trk7[:, 0], trk7[:, 1])
-    dphi = np.arctan2(tgt["sin_dphi"].numpy(), tgt["cos_dphi"].numpy())
-    coord2 = tgt["coord2"].numpy()
-    u_r = tgt["u_r"].numpy()
-    u_phi = tgt["u_phi"].numpy()
-    u_z = tgt["u_z"].numpy()
-    eloss = tgt["log_p_ratio"].numpy()
-    err1 = np.exp(tgt["log_err1"].numpy())
-    err2 = np.exp(tgt["log_err2"].numpy())
-    corr12 = tgt["corr12"].numpy()
+    pt = np.hypot(ocyl7[:, 3], ocyl7[:, 4])
+    dphi = tgt["dphi"].numpy()
+    r_hit = tgt["r"].numpy()
+    z_hit = tgt["z"].numpy()
+    d_r = tgt["d_r"].numpy()
+    d_phi = tgt["d_phi"].numpy()
+    d_z = tgt["d_z"].numpy()
+    err_phi = tgt["err_phi"].numpy()
+    err_r = tgt["err_r"].numpy()
+    err_z = tgt["err_z"].numpy()
 
     cms_blue, cms_red, cms_orange, cms_green, cms_gray = "#5790fc", "#e42536", "#f89c20", "#2f855a", "#9c9ca1"
 
@@ -503,7 +491,7 @@ def plot_prop_targets(
     if np.any(vb):
         fig, ax = plt.subplots(figsize=(10, 8))
         bins_z = np.linspace(-750, 750, 61)
-        h, _ = np.histogram(coord2[:, :N_BARREL][vb] * BARREL_Z_SCALE, bins=bins_z, density=True)
+        h, _ = np.histogram(z_hit[:, :N_BARREL][vb], bins=bins_z, density=True)
         ax.stairs(h, bins_z, color=cms_blue, lw=2.5, label="Barrel (MB1–MB4)")
         ax.axvline(-650, color="0.4", ls=":", lw=1.3, label=r"Norm. scale ($\pm 650$ cm)")
         ax.axvline(650, color="0.4", ls=":", lw=1.3)
@@ -519,7 +507,7 @@ def plot_prop_targets(
     if np.any(ve):
         fig, ax = plt.subplots(figsize=(10, 8))
         bins_r = np.linspace(0, 500, 61)
-        h, _ = np.histogram(coord2[:, N_BARREL:][ve] * ENDCAP_R_SCALE, bins=bins_r, density=True)
+        h, _ = np.histogram(r_hit[:, N_BARREL:][ve], bins=bins_r, density=True)
         ax.stairs(h, bins_r, color=cms_green, lw=2.5, label="Endcap (ME0–ME4)")
         ax.axvline(400, color="0.4", ls=":", lw=1.3, label="Norm. scale (400 cm)")
         ax.set_xlim(0, 500)
@@ -536,9 +524,9 @@ def plot_prop_targets(
     ymax = 1e-2
     if np.any(pv):
         for arr_u, lbl, col in (
-            (u_r[pv], r"$u_r$ (radial)", cms_blue),
-            (u_phi[pv], r"$u_\phi$ (azimuthal)", cms_orange),
-            (u_z[pv], r"$u_z$ (longitudinal)", cms_green),
+            (d_r[pv], r"$d_r$ (radial)", cms_blue),
+            (d_phi[pv], r"$d_\phi$ (azimuthal)", cms_orange),
+            (d_z[pv], r"$d_z$ (longitudinal)", cms_green),
         ):
             h, _ = np.histogram(arr_u, bins=bins_u, density=True)
             ymax = max(ymax, float(h.max()))
@@ -546,43 +534,21 @@ def plot_prop_targets(
     ax.set_yscale("log")
     ax.set_xlim(-1.0, 1.0)
     ax.set_ylim(ymax * 1e-4, ymax * 40.0)
-    ax.set_xlabel("Local Surface Direction Component")
+    ax.set_xlabel("Cylindrical Surface Direction Component")
     ax.set_ylabel("Normalized")
     ax.grid(alpha=0.15)
     ax.legend(loc="upper center", frameon=False, fontsize=17, title=title, title_fontsize=18)
     _finish(ax, out_dir / "direction_local.png")
 
-    # 5. energy_loss.png
-    fig, ax = plt.subplots(figsize=(10, 8))
-    bins_e = np.linspace(-3.0, 0.25, 66)
-    ymax = 1e-2
-    for mask_e, lbl, col in (
-        (vb, "Barrel (MB1–MB4)", cms_blue),
-        (ve, "Endcap (ME0–ME4)", cms_green),
-    ):
-        if np.any(mask_e):
-            sub_e = eloss[:, :N_BARREL][mask_e] if mask_e is vb else eloss[:, N_BARREL:][mask_e]
-            h, _ = np.histogram(sub_e, bins=bins_e, range=(-3.0, 0.25), density=True)
-            ymax = max(ymax, float(h.max()))
-            ax.stairs(h, bins_e, color=col, lw=2.5, label=lbl)
-    ax.set_yscale("log")
-    ax.set_xlim(-3.0, 0.25)
-    ax.set_ylim(ymax * 1e-4, ymax * 35.0)
-    ax.set_xlabel(r"Energy Loss $\log(p_{\mathrm{surf}} / p_0)$")
-    ax.set_ylabel("Normalized")
-    ax.grid(alpha=0.15)
-    ax.legend(loc="upper left", frameon=False, fontsize=17, title=title, title_fontsize=18)
-    _finish(ax, out_dir / "energy_loss.png")
-
-    # 6. uncertainty_err.png
+    # 5. uncertainty_err.png
     fig, ax = plt.subplots(figsize=(10, 8))
     bins_err = np.logspace(-0.8, 2.2, 61)
     ymax = 1e-2
     for vals, lbl, col, ls in (
-        (err1[:, :N_BARREL][vb] if np.any(vb) else np.empty(0), r"Barrel $\sigma_1$ (bending)", cms_blue, "-"),
-        (err2[:, :N_BARREL][vb] if np.any(vb) else np.empty(0), r"Barrel $\sigma_2$ (z)", cms_blue, "--"),
-        (err1[:, N_BARREL:][ve] if np.any(ve) else np.empty(0), r"Endcap $\sigma_1$ (bending)", cms_green, "-"),
-        (err2[:, N_BARREL:][ve] if np.any(ve) else np.empty(0), r"Endcap $\sigma_2$ (r)", cms_green, "--"),
+        (err_phi[:, :N_BARREL][vb] if np.any(vb) else np.empty(0), r"Barrel $\mathrm{err}_\phi$ (azimuthal)", cms_blue, "-"),
+        (err_z[:, :N_BARREL][vb] if np.any(vb) else np.empty(0), r"Barrel $\mathrm{err}_z$", cms_blue, "--"),
+        (err_phi[:, N_BARREL:][ve] if np.any(ve) else np.empty(0), r"Endcap $\mathrm{err}_\phi$ (azimuthal)", cms_green, "-"),
+        (err_r[:, N_BARREL:][ve] if np.any(ve) else np.empty(0), r"Endcap $\mathrm{err}_r$", cms_green, "--"),
     ):
         if len(vals):
             h, _ = np.histogram(vals, bins=bins_err, density=True)
@@ -597,26 +563,6 @@ def plot_prop_targets(
     ax.grid(True, which="both", alpha=0.15)
     ax.legend(loc="upper right", frameon=False, fontsize=15, title=title, title_fontsize=17)
     _finish(ax, out_dir / "uncertainty_err.png")
-
-    # 7. uncertainty_corr12.png
-    fig, ax = plt.subplots(figsize=(10, 8))
-    bins_c = np.linspace(-1.0, 1.0, 61)
-    ymax = 1e-2
-    if np.any(vb):
-        h, _ = np.histogram(corr12[:, :N_BARREL][vb], bins=bins_c, density=True)
-        ymax = max(ymax, float(h.max()))
-        ax.stairs(h, bins_c, color=cms_blue, lw=2.5, label="Barrel (MB1–MB4)")
-    if np.any(ve):
-        h, _ = np.histogram(corr12[:, N_BARREL:][ve], bins=bins_c, density=True)
-        ymax = max(ymax, float(h.max()))
-        ax.stairs(h, bins_c, color=cms_green, lw=2.5, label="Endcap (ME0–ME4)")
-    ax.set_xlim(-1.0, 1.0)
-    ax.set_ylim(0, ymax * 1.40)
-    ax.set_xlabel(r"Local Covariance Correlation $\rho_{12}$")
-    ax.set_ylabel("Normalized")
-    ax.grid(alpha=0.15)
-    ax.legend(loc="upper right", frameon=False, fontsize=17, title=title, title_fontsize=18)
-    _finish(ax, out_dir / "uncertainty_corr12.png")
 
     # 8. oracle_seg_distance.png (NO np.clip spike at right boundary!)
     if min_d2d_mu and min_d2d_bg:

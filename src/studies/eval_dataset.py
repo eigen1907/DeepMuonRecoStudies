@@ -30,9 +30,109 @@ ETA_EDGES = np.linspace(-3, 3, 61)
 CHUNK_EVENTS = 128
 
 
+def _read_sample_csr(file: h5py.File, path: Path) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], bool]:
+    """Fast contiguous aggregation for Flat CSR HDF5 files."""
+    trk_offs = np.asarray(file["track_offsets"][:], dtype=np.int64)
+    total = int(len(trk_offs) - 1)
+    has_kinematics = "track_pt" in file and "track_eta" in file
+    has_good = "track_is_good_track" in file
+    has_matched = "track_is_matched_muon" in file
+    if has_matched and total > 0:
+        t_probe = int(trk_offs[min(total, 8)])
+        has_matched = bool(np.any(np.asarray(file["track_is_matched_muon"][:t_probe]) >= 0))
+    has_tp = has_matched and all(k in file for k in ("tp_pdg_id", "tp_status", "tp_offsets"))
+    truth = has_tp
+
+    offset_map = {
+        "dt": "dt_seg_offsets",
+        "csc": "csc_seg_offsets",
+        "gem_seg": "gem_seg_offsets",
+        "rpc": "rpc_hit_offsets",
+        "gem_hit": "gem_hit_offsets",
+    }
+    arr_counts: dict[str, np.ndarray] = {}
+    for name, okey in offset_map.items():
+        if okey in file:
+            arr_counts[name] = np.diff(np.asarray(file[okey][:], dtype=np.int64))
+        else:
+            arr_counts[name] = np.zeros(total, dtype=np.int64)
+
+    arr_counts["tracks"] = np.zeros(total, dtype=np.int64)
+    arr_counts["tracker_muons"] = np.zeros(total, dtype=np.int64)
+    arr_counts["matched_muons"] = np.zeros(total, dtype=np.int64) if has_matched else np.array([], dtype=np.int64)
+    arr_counts["truth_muons"] = np.zeros(total, dtype=np.int64) if has_tp else np.array([], dtype=np.int64)
+
+    maps = (
+        {
+            key: np.zeros((100, 60), dtype=np.float64)
+            for key in ("tracks", "tracker_muons", "truth_matched")
+        }
+        if has_kinematics
+        else {}
+    )
+    tp_offs = np.asarray(file["tp_offsets"][:], dtype=np.int64) if has_tp else None
+
+    csr_chunk = 2048
+    for start in range(0, total, csr_chunk):
+        end = min(total, start + csr_chunk)
+        o = trk_offs[start : end + 1]
+        t0, t1 = int(o[0]), int(o[-1])
+        rel = o - t0
+
+        sel = np.asarray(file["track_is_good_track"][t0:t1]) == 1 if has_good else np.ones(t1 - t0, dtype=bool)
+        muon = (np.asarray(file["track_is_trk_muon"][t0:t1]) == 1) & sel
+
+        def per_event_count(flags: np.ndarray) -> np.ndarray:
+            c = np.empty(flags.size + 1, dtype=np.int64)
+            c[0] = 0
+            np.cumsum(flags, dtype=np.int64, out=c[1:])
+            return np.diff(c[rel])
+
+        arr_counts["tracks"][start:end] = per_event_count(sel)
+        arr_counts["tracker_muons"][start:end] = per_event_count(muon)
+
+        matched = None
+        if has_matched:
+            matched = (np.asarray(file["track_is_matched_muon"][t0:t1]) == 1) & sel
+            arr_counts["matched_muons"][start:end] = per_event_count(matched)
+        if has_tp and tp_offs is not None:
+            to = tp_offs[start : end + 1]
+            p0, p1 = int(to[0]), int(to[-1])
+            pdg = np.asarray(file["tp_pdg_id"][p0:p1])
+            status = np.asarray(file["tp_status"][p0:p1])
+            tp_mu = (np.abs(pdg) == 13) & (status == 1)
+            c = np.empty(tp_mu.size + 1, dtype=np.int64)
+            c[0] = 0
+            np.cumsum(tp_mu, dtype=np.int64, out=c[1:])
+            arr_counts["truth_muons"][start:end] = np.diff(c[to - p0])
+
+        if has_kinematics:
+            pt = np.asarray(file["track_pt"][t0:t1])
+            eta = np.asarray(file["track_eta"][t0:t1])
+            valid = sel & np.isfinite(pt) & np.isfinite(eta)
+            cats = {"tracks": valid, "tracker_muons": valid & muon}
+            if matched is not None:
+                cats["truth_matched"] = valid & matched
+            for name, m in cats.items():
+                if np.any(m):
+                    maps[name] += np.histogram2d(pt[m], eta[m], bins=(PT_EDGES, ETA_EDGES))[0]
+
+    print(
+        f"{path.name} (CSR): {total:,} events, truth={'available' if truth else ('track-only' if has_matched else 'unavailable')}, "
+        f"2D={'yes' if has_kinematics else 'no'}"
+    )
+    arr_counts["dt_csc"] = arr_counts["dt"] + arr_counts["csc"]
+    arr_counts["segments"] = arr_counts["dt_csc"] + arr_counts["gem_seg"]
+    arr_counts["hits"] = arr_counts["rpc"] + arr_counts["gem_hit"]
+    arr_counts["primitives"] = arr_counts["dt_csc"] + arr_counts["hits"]
+    return arr_counts, maps, truth
+
+
 def read_sample(path: Path) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray], bool]:
     """Read needed branches in event chunks; retain counts and 2D (pT, eta) bin sums."""
     with h5py.File(path, "r") as file:
+        if "track_offsets" in file:
+            return _read_sample_csr(file, path)
         total = len(file["track_is_trk_muon"])
         has_kinematics = "track_pt" in file and "track_eta" in file
         truth = all(k in file for k in ("track_is_matched_muon", "tp_pdg_id", "tp_status"))
@@ -164,8 +264,12 @@ def plot_dataset_sample(
     output_dir.mkdir(parents=True, exist_ok=True)
     red = "#e43d42"
     objects = [("tracks", "Tracker Tracks", "C0"), ("tracker_muons", "Tracker Muons", red)]
-    if truth:
-        objects += [("matched_muons", "Matched Muons", "C2"), ("truth_muons", "Truth Muons", red)]
+    has_matched = len(counts.get("matched_muons", ())) > 0
+    has_tp = len(counts.get("truth_muons", ())) > 0
+    if has_matched:
+        objects.append(("matched_muons", "Matched Muons", "C2"))
+    if has_tp:
+        objects.append(("truth_muons", "Truth Muons", red))
     for key, label, color in objects:
         bins = (3, -0.5, 2.5) if key in ("matched_muons", "truth_muons") else None
         save_hist(output_dir / f"{key}.png", [(counts[key], label, color)],
@@ -183,6 +287,6 @@ def plot_dataset_sample(
                   [(counts[key], label, color) for key, label, color in items],
                   xlabel, title, com, data, cms_label=cms_label)
     for key, image in maps.items():
-        if key != "truth_matched" or truth:
+        if key != "truth_matched" or has_matched or truth:
             save_map(output_dir / f"{key}_pt_eta.png", image, com, key,
                      data=data, cms_label=cms_label)

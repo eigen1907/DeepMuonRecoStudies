@@ -1,19 +1,27 @@
 universe = vanilla
 executable = $(condor_dir)/run_phase2.sh
-arguments = $(cfg:run_rereco_cfg.py) $(inputFile) $(max_events)
+arguments = $(events) $(skip_events) $(input_lfn) $(output_file) $(threads:4)
 environment = "DMR_CMSSW_BASE=$(cmssw_base)"
+
+MY.SendCredential = True
+use_x509userproxy = True
+x509userproxy = $(proxy)
 
 should_transfer_files = YES
 when_to_transfer_output = ON_EXIT
-transfer_output_files = output.root
-transfer_output_remaps = "output.root=$(output_dir)/$(label:output)_$(ClusterId)_$(ProcId).root"
+transfer_output_files = $(output_file)
+output_destination = $(output_destination)
+MY.XRDCP_CREATE_DIR = True
 
-request_cpus = 1
-request_memory = $(memory:8000MB)
-request_disk = $(disk:60GB)
+request_cpus = $(threads:4)
+request_memory = $(memory:12000MB)
+request_disk = $(disk:4GB)
++JobFlavour = "$(flavour:workday)"
+max_materialize = $(max_materialize:120)
+max_retries = 2
 
-output = $(log_dir)/$(label:output)_$(ClusterId)_$(ProcId).out
-error = $(log_dir)/$(label:output)_$(ClusterId)_$(ProcId).err
-log = $(log_dir)/$(label:output)_$(ClusterId).log
+output = $(log_root)/$(output_file).$(ClusterId).$(ProcId).out
+error = $(log_root)/$(output_file).$(ClusterId).$(ProcId).err
+log = $(log_root)/cluster_$(ClusterId).log
 
-queue inputFile from $(input_list)
+queue events,skip_events,input_lfn,output_file from $(job_list)

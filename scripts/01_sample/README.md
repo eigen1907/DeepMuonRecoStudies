@@ -38,4 +38,17 @@ bash scripts/01_sample/submit.sh run3-data --test
 bash scripts/01_sample/submit.sh run3-data
 ```
 
+## 4. 대량 샘플 생산 제출 (CERN lxplus HTCondor, 1-pass / 중간 RECO 미저장)
+
+```bash
+# Phase-2 MC (DIGI-RAW → 1-pass RECO + DeepMuonRecoNtuplizer)
+python3 scripts/01_sample/condor/phase2/submit_phase2.py --yes
+
+# Run-3 Data (Muon0 AOD → DeepMuonRecoNtuplizer)
+python3 scripts/01_sample/condor/run3/submit_data.py --yes
+
+# Run-3 MC (SingleMu GEN-SIM → Premixlib2024 DIGI2RAW → 1-pass RECO + Ntuplizer)
+python3 scripts/01_sample/condor/run3/submit_mc.py --yes
+```
+
 하위 백엔드 구현은 `slurm/{phase2,run3}/` 및 `condor/{phase2,run3}/`에 있다.

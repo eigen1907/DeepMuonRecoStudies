@@ -13,7 +13,7 @@ HL-LHC(Phase-2, 200 PU) 및 Run-3 환경에서 **CMS `MuonIdProducer` (`muons1st
 - **비교 모델 2축** *(동일 Flat CSR 데이터셋 · 동일 Stage 06/08 지표로 공정 비교)*:
   1. **Attention 기반 (`DeepMuonReco` / `muonly`)**: `LatentCrossAttention` (Perceiver 스타일 크로스 어텐션)
   2. **물리 기반 Surrogate Propagator + Segment Matcher (`studies.propagator`)**:
-     - **Stage 1 Propagator** (`ResMLP` / `DualStepper`): 내부 트랙에서 10개 CMS 기준 뮤온 표면(`MB1–4`, `ME0–4`)으로의 `SteppingHelixPropagator` 전파 결과를 `< 1 cm` 정밀도로 근사
+     - **Stage 1 Propagator** (`ResMLP`): 내부 트랙에서 10개 CMS 기준 뮤온 표면(`MB1–4`, `ME0–4`)으로의 `SteppingHelixPropagator` 전파 결과를 `< 1 cm` 정밀도로 근사
      - **Stage 2 Matcher** (`Top-K 2D` / `CompetitionMLP`): 예측 위치·방향과 실제 DT/CSC/ME0 세그먼트 간 잔차(`dR, dφ, dZ, dDir`) 및 트랙 간 경쟁 피처로 최종 로짓 산출
 
 ---
@@ -50,7 +50,8 @@ configs/                        3계층 YAML 설정 (Single Source of Truth: sit
 └── experiments/
     ├── default.yaml            Attention (LatentCrossAttention) 기본 100 epoch 학습
     ├── sanity.yaml             Attention 빠른 sanity check
-    └── propagator_grid.yaml    Propagator × Matcher 3×3 아키텍처 스케일링 그리드 정의
+    ├── prop_grid.yaml          Propagator 단독 3×3 아키텍처 스케일링 그리드
+    └── oracle_matcher_grid.yaml Oracle(CMSSW True) 기반 Matcher 3×3 사전학습 그리드
 docs/
 └── physics_overview.md         10개 CMS 뮤온 표면, Flat CSR 스키마, Surrogate+Matcher 물리 가이드
 metadata/
@@ -60,14 +61,14 @@ src/studies/                    재사용 Python 라이브러리 (실행 스크�
 ├── config.py / paths.py / plot_style.py
 ├── h5_io.py                    Flat CSR(구 vlen 호환) 스트리밍 I/O, NVMe 스테이징, EOS 원자적 업로드
 ├── eval_dataset.py             Stage 03 데이터셋 분포 진단
-├── eval_model.py               Stage 06 WP 캘리브레이션·AUROC·TNR·CMS 공식 플롯 (단일 엔진)
-├── benchmark.py                Stage 09 FastTimerService 파싱·비교 플롯
+├── eval_model.py               Stage 06 WP 캘리브레이션·AUROC·TNR·CMS 공식 플롯 (01_overview/02_preselection/03_mc_truth)
+├── benchmark.py                Stage 08 FastTimerService 파싱·비교 플롯
 └── propagator/                 Surrogate Propagator + Segment Matcher 코어
-    ├── physics.py              10개 CMS 뮤온 표면 기하·인코딩·물리 손실
-    ├── models.py               ResMLP / DualStepper Propagator
+    ├── physics.py              10개 CMS 뮤온 표면 기하·인코딩·Oracle 변환
+    ├── models.py               ResMLP Propagator
     ├── matchers.py             Top-K 2D / CompetitionMLP Matcher & 쌍 기하 피처
     ├── export_onnx.py          opset-17 ONNX 변환 & ORT CPU 정합성·지연 검증
-    └── pipeline.py             15k-chunk 스트리밍 학습·피처 캐싱·추론 파이프라인
+    └── pipeline.py             GPU-상주 청크 스트리밍 학습·피처 캐싱·추론 파이프라인
 scripts/                        번호순 01~08 단일 진입점
 ├── setup_env.sh                lxplus PyTorch 번들 언팩 및 output/ -> EOS 연결
 ├── 01_sample/                  [1] CMSSW Ntuple 생산 (Slurm & HTCondor 1-pass)
@@ -75,7 +76,7 @@ scripts/                        번호순 01~08 단일 진입점
 ├── 03_eval_dataset/            [3] 데이터셋 물리 분포 검증 (plot.py, run.sh)
 ├── 04_train/                   [4] 모델 학습 (local/, condor/)
 ├── 05_predict/                 [5] val/test 추론 점수 생성 (predict.py, run.sh)
-├── 06_eval_model/              [6] 모델 성능 평가(plot.py), Propagator/Matcher 4종 진단(plot_prop_diag.py), 통합 Pareto(plot_summary.py)
+├── 06_eval_model/              [6] 분류기 평가(plot.py), Propagator 단독·그리드 평가(plot_prop.py), 2-Stage 진단(plot_prop_diag.py), 통합 Pareto(plot_summary.py)
 ├── 07_export_onnx/             [7] ONNX 변환·검증 (export.py — muonly/propagator 자동 분기)
 └── 08_eval_cmssw/              [8] CMSSW base/onnx 점검(check_cmssw.sh) 및 CPU/GPU 벤치마크 (run.sh, condor/submit.py)
 output/ -> EOS                  모든 산출물 (01~08 1:1 매핑, 데이터 2단계 / 모델 3단계)
@@ -107,8 +108,9 @@ python3 scripts/02_dataset/build_csr_h5.py --inputs a.root b.root --output test.
 bash scripts/03_eval_dataset/run.sh phase2-mc
 
 # [04] 모델 학습
-bash scripts/04_train/condor/submit.sh --dataset phase2-mc --experiment default                        # Attention (100ep)
-python3 scripts/04_train/condor/submit_propagator.py --dataset phase2-mc --experiment propagator_grid --yes      # Propagator+Matcher
+bash scripts/04_train/condor/submit.sh --dataset phase2-mc --experiment default                                   # Attention (100ep)
+python3 scripts/04_train/condor/submit_propagator.py --dataset phase2-mc --experiment prop_grid --yes             # Propagator 3×3
+python3 scripts/04_train/condor/submit_propagator.py --dataset phase2-mc --experiment oracle_matcher_grid --yes   # Oracle Matcher 3×3
 
 # [05] 추론 및 [06] 공식 CMS 평가 플롯 (muonly & propagator 동일 명령)
 bash scripts/05_predict/run.sh --model output/04_model/phase2-mc/<run> --dataset phase2-mc

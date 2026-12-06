@@ -182,6 +182,7 @@ def ensure_predictions(model: Path, test_h5: Path, need_val: bool = True) -> tup
 
 
 def _save(ax, name: str, output: Path, com: float, cms_label: str) -> None:
+    output.mkdir(parents=True, exist_ok=True)
     hep.cms.label(cms_label, ax=ax, data=False, com=com, fontsize=24)
     ax.figure.savefig(output / name, dpi=150, bbox_inches="tight")
     plt.close(ax.figure)
@@ -374,31 +375,36 @@ def evaluate_predictions(
     labels = [wp_label(r["tpr_requested"]) for r in records]
     ml_curves = [(label, color, "o") for label, color in zip(labels, WP_COLORS)]
 
-    auc = _roc_plots(h, labels, output_dir, com, sample, cms_label)
-    _score_plot(h, output_dir, com, sample, cms_label)
-    _threshold_plot(h, records, output_dir, com, sample, cms_label)
+    overview_dir = output_dir / "01_overview"
+    presel_dir = output_dir / "02_preselection"
+    truth_dir = output_dir / "03_mc_truth"
+
+    auc = _roc_plots(h, labels, overview_dir, com, sample, cms_label)
+    _score_plot(h, overview_dir, com, sample, cms_label)
+    _threshold_plot(h, records, overview_dir, com, sample, cms_label)
+    _event_plot(events, labels, overview_dir, com, sample, phase2, cms_label)
+
     for xmax, suffix in ((100, "full"), (10, "low")):
         _pt_plot(h, "signal", ml_curves, xmax, "Efficiency", False,
-                 output_dir, f"eff_pt_{suffix}.png", com, cms_label, ymin=0.8)
+                 presel_dir, f"eff_pt_{suffix}.png", com, cms_label, ymin=0.8)
         _pt_plot(h, "background", ml_curves, xmax, "Background Rejection", True,
-                 output_dir, f"rej_pt_{suffix}.png", com, cms_label)
+                 presel_dir, f"rej_pt_{suffix}.png", com, cms_label)
     _map_plot(h, "signal", map_label, 10, f"Signal Efficiency (ML {map_label})",
-              output_dir, "signal_eff_2d.png", com, cms_label)
+              presel_dir, "signal_eff_2d.png", com, cms_label)
     _map_plot(h, "background", map_label, 20, f"Background Rejection (ML {map_label})",
-              output_dir, "bkg_rej_2d.png", com, cms_label, invert=True)
-    _event_plot(events, labels, output_dir, com, sample, phase2, cms_label)
+              presel_dir, "bkg_rej_2d.png", com, cms_label, invert=True)
 
     if ("total", "truth") in h:
         truth_curves = [("CMS", "#a83ca8", "s"), *ml_curves]
         for xmax, suffix in ((100, "full"), (10, "low")):
             _pt_plot(h, "truth", truth_curves, xmax, "Truth Muon Efficiency", False,
-                     output_dir, f"truth_eff_pt_{suffix}.png", com, cms_label)
+                     truth_dir, f"truth_eff_pt_{suffix}.png", com, cms_label)
             _pt_plot(h, "nontruth", truth_curves, xmax, "Fake Rate", False,
-                     output_dir, f"fake_rate_pt_{suffix}.png", com, cms_label)
+                     truth_dir, f"fake_rate_pt_{suffix}.png", com, cms_label)
         for base, title, xmax, stem in (("truth", "Truth Muon Efficiency", 10, "truth_eff"),
                                         ("nontruth", "Fake Rate", 20, "fake_rate")):
-            _map_plot(h, base, "CMS", xmax, title, output_dir, f"{stem}_cms_2d.png", com, cms_label)
-            _map_plot(h, base, map_label, xmax, title, output_dir, f"{stem}_ml_2d.png", com, cms_label)
+            _map_plot(h, base, "CMS", xmax, title, truth_dir, f"{stem}_cms_2d.png", com, cms_label)
+            _map_plot(h, base, map_label, xmax, title, truth_dir, f"{stem}_ml_2d.png", com, cms_label)
 
     summary = {
         "run": run_tag,

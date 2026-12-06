@@ -84,8 +84,10 @@ echo "=== Running Stage 04 + 05 + 07: $RUN_NAME ==="
   "$@"
 
 echo "=== Running Stage 06 official CMS plots for all exported variants ==="
+found_preds=0
 for pred_run_dir in "$LOCAL_OUT/05_predict"/*; do
   [[ -f "$pred_run_dir/test.h5" ]] || continue
+  found_preds=1
   tag=$(basename "$pred_run_dir")
   "$PYTHON" "$DMR_STUDIES_DIR/scripts/06_eval_model/plot.py" \
     --pred-dir "$pred_run_dir" \
@@ -94,5 +96,16 @@ for pred_run_dir in "$LOCAL_OUT/05_predict"/*; do
     --h5 "$DATA_DIR/test.h5" \
     --output "$LOCAL_OUT/06_eval_model/$tag"
 done
+
+if [[ "$found_preds" -eq 0 && -f "$LOCAL_OUT/04_model/$RUN_NAME/propagator.pt" ]]; then
+  echo "=== Running Stage 06 standalone Propagator physics plots ==="
+  "$PYTHON" "$DMR_STUDIES_DIR/scripts/06_eval_model/plot_prop.py" \
+    --dataset "$DATASET_TAG" \
+    --prop-ckpt "$LOCAL_OUT/04_model/$RUN_NAME/propagator.pt" \
+    --run-name "$RUN_NAME" \
+    --h5 "$DATA_DIR/test.h5" \
+    --max-events 5000 \
+    --output "$LOCAL_OUT/06_eval_model/$RUN_NAME"
+fi
 
 echo "=== DONE $RUN_NAME ==="

@@ -44,8 +44,8 @@ val_args=()
 [[ -n "$events" ]] && val_args+=(--events "$events")
 
 if (( do_export )); then
-  PYTHONPATH="$model_repo/src:$stage_dir" "$py" "$stage_dir/export.py" "${export_args[@]}"
+  PYTHONPATH="$model_repo/src:$studies/src:$stage_dir" "$py" "$stage_dir/export.py" "${export_args[@]}"
 fi
 if (( do_validate )); then
-  PYTHONPATH="$model_repo/src:$stage_dir" "$py" "$stage_dir/validate.py" "${val_args[@]}"
+  PYTHONPATH="$model_repo/src:$studies/src:$stage_dir" "$py" "$stage_dir/validate.py" "${val_args[@]}"
 fi

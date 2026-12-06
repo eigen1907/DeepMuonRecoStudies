@@ -131,18 +131,22 @@ def validate_edm(directory, process, threshold):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--run", default="phase2-mc/baseline-01",
-                        help="Model run key (<train_dataset>/<run>) under output/09_eval_cmssw/")
+    parser.add_argument("--run", default="phase2-mc/lca",
+                        help="Model run key (<train_dataset>/<model>) under output/08_eval_cmssw/")
     parser.add_argument("--dataset", default=None,
-                        help="Eval dataset label under output/09_eval_cmssw/<train_dataset>/<run>/ (default: <train_dataset>)")
+                        help="Eval dataset label (default: <train_dataset>)")
     parser.add_argument("--input", type=Path, default=None)
     parser.add_argument("--process", default="MUONBENCH")
     parser.add_argument("--threshold", type=float, default=0.38735)
     parser.add_argument("--scores", type=Path, help="Validate testMuonIdONNX_cfg.py's two score maps")
     args = parser.parse_args()
     run_path = Path(args.run)
-    eval_dataset = args.dataset or (run_path.parts[0] if len(run_path.parts) >= 2 else "phase2-mc")
-    input_dir = args.input or (ROOT / "output/09_eval_cmssw" / run_path / eval_dataset / "runs")
+    train_ds = run_path.parts[0] if len(run_path.parts) >= 2 else "phase2-mc"
+    eval_dataset = args.dataset or train_ds
+    base_dir = ROOT / "output/08_eval_cmssw" / run_path
+    if eval_dataset != train_ds:
+        base_dir = base_dir / f"on_{eval_dataset}"
+    input_dir = args.input or (base_dir / "runs")
     if not np.isfinite(args.threshold) or not 0 <= args.threshold <= 1:
         parser.error("threshold must be a probability between 0 and 1")
     try:

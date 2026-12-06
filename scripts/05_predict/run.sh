@@ -56,7 +56,11 @@ data_dir="${data_dir_override:-$studies/output/02_dataset/$DMR_DATASET_TAG}"
 
 data_abs=$(readlink -f "$data_dir")
 eval_tag=$(basename "$data_abs")
-pred_dir="$studies/output/05_predict/$exp_name/$run_name/$eval_tag"
+if [[ "$eval_tag" == "$exp_name" ]]; then
+  pred_dir="$studies/output/05_predict/$exp_name/$run_name"
+else
+  pred_dir="$studies/output/05_predict/$exp_name/$run_name/on_$eval_tag"
+fi
 
 case "$split_mode" in
   both) splits=(val test) ;;
@@ -67,7 +71,7 @@ esac
 cd "$model_repo"
 for split in "${splits[@]}"; do
   echo "=== Predicting split=$split -> $pred_dir/$split.h5 ==="
-  PYTHONPATH="src" "$model_repo/.venv/bin/python" "$studies/scripts/05_predict/predict.py" \
+  PYTHONPATH="src:$studies/src" "$model_repo/.venv/bin/python" "$studies/scripts/05_predict/predict.py" \
     -c "$ckpt" -s "$split" \
     "paths.${split}_file=$data_abs/${split}.h5" \
     "paths.prediction_dir=$pred_dir" \

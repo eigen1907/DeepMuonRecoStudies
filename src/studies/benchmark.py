@@ -81,9 +81,17 @@ def read_timing(path: Path, mode: str) -> dict:
 
 
 def read_runs(directory: Path) -> tuple[dict, float]:
-    """Require completed baseline, CPU-filter and GPU-filter runs of the same events."""
+    """Load baseline + cpu_filter (and gpu_filter when present with matching input) on the same events."""
+    active_modes = ["baseline", "cpu_filter"]
+    gpu_settings_path = directory / "gpu_filter" / "settings.txt"
+    base_settings_path = directory / "baseline" / "settings.txt"
+    if gpu_settings_path.is_file() and base_settings_path.is_file():
+        b_s = dict(line.split("=", 1) for line in base_settings_path.read_text().splitlines())
+        g_s = dict(line.split("=", 1) for line in gpu_settings_path.read_text().splitlines())
+        if b_s.get("input") == g_s.get("input") and b_s.get("maxEvents") == g_s.get("maxEvents"):
+            active_modes.append("gpu_filter")
     runs, settings = {}, {}
-    for mode in MODES:
+    for mode in active_modes:
         folder = directory / mode
         settings[mode] = dict(
             line.split("=", 1) for line in (folder / "settings.txt").read_text().splitlines()
@@ -125,11 +133,15 @@ def read_runs(directory: Path) -> tuple[dict, float]:
                 key: row["muons1stStep"] + row.get("muonIdONNX", 0.0) for key, row in events.items()
             },
         }
-    for name in ("input", "maxEvents", "threshold"):
+    for name in ("input", "maxEvents"):
         values = {setting.get(name) for setting in settings.values()}
         if len(values) != 1 or None in values or "" in values:
             raise ValueError(f"Run settings differ or are missing: {name}")
-    hashes = {settings[mode].get("modelSHA256") for mode in MODES[1:]}
+    onnx_modes = [m for m in active_modes if m != "baseline"]
+    thrs = {settings[m].get("threshold") for m in onnx_modes}
+    if len(thrs) != 1 or None in thrs or "" in thrs:
+        raise ValueError("Run settings differ or are missing: threshold")
+    hashes = {settings[mode].get("modelSHA256") for mode in onnx_modes}
     if len(hashes) != 1 or None in hashes or "" in hashes:
         raise ValueError("All ONNX runs must use the same recorded model")
     keys = set(runs["baseline"]["event_ms"])
@@ -147,20 +159,21 @@ def working_point_label(threshold: float) -> str:
     return f"Threshold = {threshold:g}"
 
 
-def _save(ax, output: Path, name: str, cms_label: str, right_ax=None) -> None:
+def _save(ax, output: Path, name: str, cms_label: str, right_ax=None, com: float = 14, is_data: bool = False) -> None:
     sunburst = name == "timing_sunburst"
+    com_txt = f"({com:g} TeV)"
     hep.cms.label(
-        cms_label, ax=ax, data=False, com=14,
+        cms_label, ax=ax, data=is_data, com=com,
         rlabel="" if right_ax is not None or sunburst else None,
         fontsize=20 if right_ax is not None else 24,
     )
     if right_ax is not None:
         if hasattr(hep.label, "lumitext"):
-            hep.label.lumitext("(14 TeV)", ax=right_ax, fontsize=20)
+            hep.label.lumitext(com_txt, ax=right_ax, fontsize=20)
         else:
-            right_ax.set_title("(14 TeV)", loc="right", fontsize=20)
+            right_ax.set_title(com_txt, loc="right", fontsize=20)
     if sunburst:
-        ax.figure.text(0.98, ax.get_position().y1 + 0.01, "(14 TeV)",
+        ax.figure.text(0.98, ax.get_position().y1 + 0.01, com_txt,
                        ha="right", va="bottom", fontsize=24)
     filename = output / f"{name}.png"
     ax.figure.savefig(filename, dpi=150, bbox_inches="tight")
@@ -168,7 +181,7 @@ def _save(ax, output: Path, name: str, cms_label: str, right_ax=None) -> None:
     print(filename)
 
 
-def timing_plot(runs: dict, threshold: float, output: Path, cms_label: str = "Private Work") -> None:
+def timing_plot(runs: dict, threshold: float, output: Path, cms_label: str = "Private Work", com: float = 14, is_data: bool = False) -> None:
     keys = sorted(runs["baseline"]["muon_ms"])
     baseline = np.array([runs["baseline"]["muon_ms"][key] for key in keys])
     if np.any(baseline <= 0):
@@ -177,6 +190,8 @@ def timing_plot(runs: dict, threshold: float, output: Path, cms_label: str = "Pr
     ratios = []
     ax.axhline(1, color="0.6", ls="--", lw=1)
     for device, marker in (("cpu", "o"), ("gpu", "s")):
+        if f"{device}_filter" not in runs:
+            continue
         values = np.array([runs[device + "_filter"]["chain_ms"][key] for key in keys]) / baseline
         ratios.extend(values)
         ax.scatter(baseline, values, s=18, marker=marker, color=COLORS[device],
@@ -188,19 +203,22 @@ def timing_plot(runs: dict, threshold: float, output: Path, cms_label: str = "Pr
     ax.legend(loc="lower right", fontsize=21, markerscale=1.7,
               title="Filtered = MuonIdProducer + ONNX", title_fontsize=12)
     ax.grid(alpha=0.2, ls=":")
-    _save(ax, output, "paired_timing", cms_label)
+    _save(ax, output, "paired_timing", cms_label, com=com, is_data=is_data)
 
 
-def distribution_plot(runs: dict, threshold: float, output: Path, cms_label: str = "Private Work") -> None:
+def distribution_plot(runs: dict, threshold: float, output: Path, cms_label: str = "Private Work", com: float = 14, is_data: bool = False) -> None:
     keys = sorted(runs["baseline"]["muon_ms"])
-    times = {mode: np.array([runs[mode]["chain_ms"][key] for key in keys]) for mode in MODES}
+    devices = [d for d in ("cpu", "gpu") if f"{d}_filter" in runs]
+    active_modes = ["baseline"] + [f"{d}_filter" for d in devices]
+    times = {mode: np.array([runs[mode]["chain_ms"][key] for key in keys]) for mode in active_modes}
     baseline = times["baseline"]
     maximum = max(values.max() for values in times.values())
     bins = np.linspace(0, maximum * 1.1, 21)
-    fig, axes = plt.subplots(1, 2, figsize=(14, 7), sharex=True, sharey=True)
+    fig, axes = plt.subplots(1, len(devices), figsize=(8 if len(devices) == 1 else 14, 7), sharex=True, sharey=True)
+    axes_list = [axes] if len(devices) == 1 else list(axes)
     fig.subplots_adjust(wspace=0.08)
     peak = 0
-    for device, ax in zip(("cpu", "gpu"), axes):
+    for device, ax in zip(devices, axes_list):
         run = runs[device + "_filter"]
         muon_mean = np.mean([run["muon_ms"][key] for key in keys])
         onnx_mean = np.mean([run["onnx_ms"][key] for key in keys])
@@ -218,8 +236,8 @@ def distribution_plot(runs: dict, threshold: float, output: Path, cms_label: str
                 transform=ax.transAxes, va="top", fontsize=14)
         ax.legend(loc="upper right", fontsize=13)
         ax.grid(alpha=0.2, ls=":")
-    axes[0].set(ylabel="Events", ylim=(0, max(peak, 1) * 1.5))
-    _save(axes[0], output, "timing_distribution", cms_label, right_ax=axes[1])
+    axes_list[0].set(ylabel="Events", ylim=(0, max(peak, 1) * 1.5))
+    _save(axes_list[0], output, "timing_distribution", cms_label, right_ax=axes_list[1] if len(axes_list) > 1 else None, com=com, is_data=is_data)
 
 
 def group_modules(modules: list[dict]) -> dict[str, list[tuple[str, float]]]:
@@ -247,8 +265,9 @@ def group_modules(modules: list[dict]) -> dict[str, list[tuple[str, float]]]:
     return grouped
 
 
-def sunburst_plot(runs: dict, threshold: float, output: Path, cms_label: str = "Private Work") -> None:
-    run = runs["gpu_filter"]
+def sunburst_plot(runs: dict, threshold: float, output: Path, cms_label: str = "Private Work", com: float = 14, is_data: bool = False) -> None:
+    mode_key = "gpu_filter" if "gpu_filter" in runs else "cpu_filter"
+    run = runs[mode_key]
     groups = sorted(group_modules(run["modules"]).items(), key=lambda item: -sum(v for _, v in item[1]))
     totals = [sum(value for _, value in members) for _, members in groups]
     total = sum(totals)
@@ -288,21 +307,22 @@ def sunburst_plot(runs: dict, threshold: float, output: Path, cms_label: str = "
         ax.text(0.95 * np.cos(np.deg2rad(angle)), 0.95 * np.sin(np.deg2rad(angle)), text,
                 ha="center", va="center", rotation=rotation, fontsize=9)
     mean_seconds = total / len(run["event_ms"]) / 1000
-    ax.text(0, 0, f"GPU filter\n{mean_seconds:.2f} s/event\nModule-time sum", ha="center", va="center", fontsize=17)
+    mode_label = "GPU filter" if mode_key == "gpu_filter" else "CPU filter"
+    ax.text(0, 0, f"{mode_label}\n{mean_seconds:.2f} s/event\nModule-time sum", ha="center", va="center", fontsize=17)
     handles = [Patch(facecolor=GROUPS[name][0], label=f"{name}: {100 * value / total:.1f}%")
                for (name, _), value in zip(groups, totals)]
     ax.legend(handles=handles, loc="center left", bbox_to_anchor=(1.02, 0.5), fontsize=15)
     ax.text(0.5, -0.08, f"Events: {len(run['event_ms']):,}; {working_point_label(threshold)}\n"
             "Σ module wall times incl. I/O; inner = subsystem, outer = module",
             transform=ax.transAxes, ha="center", va="top", fontsize=12)
-    _save(ax, output, "timing_sunburst", cms_label)
+    _save(ax, output, "timing_sunburst", cms_label, com=com, is_data=is_data)
 
 
-def plot_benchmark_suite(input_dir: Path, output_dir: Path, cms_label: str = "Private Work") -> None:
+def plot_benchmark_suite(input_dir: Path, output_dir: Path, cms_label: str = "Private Work", com: float = 14, is_data: bool = False) -> None:
     runs, threshold = read_runs(input_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    timing_plot(runs, threshold, output_dir, cms_label=cms_label)
-    distribution_plot(runs, threshold, output_dir, cms_label=cms_label)
-    sunburst_plot(runs, threshold, output_dir, cms_label=cms_label)
+    timing_plot(runs, threshold, output_dir, cms_label=cms_label, com=com, is_data=is_data)
+    distribution_plot(runs, threshold, output_dir, cms_label=cms_label, com=com, is_data=is_data)
+    sunburst_plot(runs, threshold, output_dir, cms_label=cms_label, com=com, is_data=is_data)
     for obsolete in ("onnx_timing.png", "muon_retention_pt.png"):
         (output_dir / obsolete).unlink(missing_ok=True)

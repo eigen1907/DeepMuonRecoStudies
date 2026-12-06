@@ -1,6 +1,11 @@
+family: attention
+description: "Default 100-epoch LatentCrossAttention training (DeepMuonReco / muonly)"
 exp_name: ${dataset}
 condor:
-  flavour: workday
+  flavour: tomorrow
+  cpus: 8
+  memory: 48GB
 hydra_args:
   - exp=${dataset}
+  - optim.max_epochs=100
   - torch.precision=float32

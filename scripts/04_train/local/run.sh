@@ -2,7 +2,7 @@
 # Stage 04 (local multi-GPU): Launch DeepMuonReco training in zellij using YAML presets.
 #
 # Usage:
-#   bash scripts/04_train/local/run.sh [--dataset phase2-mc] [--experiment default|100ep|sanity] [--gpus "0 1 2 3"] [-- HYDRA_ARGS...]
+#   bash scripts/04_train/local/run.sh [--dataset phase2-mc] [--experiment default|sanity] [--gpus "0 1 2 3"] [-- HYDRA_ARGS...]
 set -euo pipefail
 
 studies=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)
@@ -45,7 +45,8 @@ session="${experiment}-$(date +%y%m%d-%H%M%S)-$$"
 zellij attach -b "$session"
 for gpu in $gpus; do
   zellij --session "$session" action new-tab --cwd "$PWD" --name "gpu$gpu" -- \
-    env CUDA_VISIBLE_DEVICES="$gpu" uv run python scripts/train.py \
+    env CUDA_VISIBLE_DEVICES="$gpu" PYTHONPATH="$PWD/src:$studies/src" uv run python scripts/train.py \
+    --config-dir "$studies/configs/hydra" \
     "paths.data_dir=$data_dir" \
     "paths.log_dir=$log_dir" \
     "${preset_arr[@]}" \

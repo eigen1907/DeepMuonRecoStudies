@@ -19,8 +19,8 @@ import mplhep as hep
 import numpy as np
 
 from studies.config import infer_dataset_name, load_config
-from studies.h5_io import iter_scored_chunks, stage_h5_to_local
-from studies.paths import MODEL_REPO, ROOT, STAGE_DIRS, run_key
+from studies.h5_io import h5_num_events, is_csr_h5, iter_scored_chunks, stage_h5_to_local
+from studies.paths import CONFIGS, MODEL_REPO, ROOT, STAGE_DIRS, run_key, stage_run_dir
 from studies.plot_style import color_scale
 
 
@@ -94,18 +94,47 @@ def calibrate_working_points(val_h5: Path, val_score_h5: Path) -> list[dict]:
     """Calibrate the 95% / 99% / 99.9% signal-efficiency thresholds on validation scores."""
     selected = []
     with h5py.File(val_h5, "r") as data, h5py.File(val_score_h5, "r") as prediction:
-        scores = prediction["score"]
-        if len(scores) != len(data["track_is_good_track"]):
+        csr_score = "score_offsets" in prediction
+        n_scores = int(len(prediction["score_offsets"]) - 1) if csr_score else len(prediction["score"])
+        n_data = h5_num_events(data)
+        if n_scores != n_data:
             raise ValueError("Predictions cover only part of val.h5")
-        for start in range(0, len(scores), 256):
-            stop = min(start + 256, len(scores))
-            masks = data["track_is_good_track"][start:stop]
-            targets = data["track_is_trk_muon"][start:stop]
-            block = scores[start:stop]
-            selected.extend(
-                score[target[np.asarray(mask, bool)].astype(bool)]
-                for mask, target, score in zip(masks, targets, block)
-            )
+
+        if is_csr_h5(data):
+            offs = np.asarray(data["track_offsets"][:], dtype=np.int64)
+            step = 2048
+            for start in range(0, n_scores, step):
+                stop = min(start + step, n_scores)
+                t0, t1 = int(offs[start]), int(offs[stop])
+                target = np.asarray(data["track_is_trk_muon"][t0:t1], dtype=bool)
+                if "track_is_good_track" in data:
+                    mask = np.asarray(data["track_is_good_track"][t0:t1], dtype=bool)
+                    if not mask.all():
+                        target = target[mask]
+                if csr_score:
+                    so = np.asarray(prediction["score_offsets"][start : stop + 1], dtype=np.int64)
+                    flat_scores = np.asarray(prediction["score"][int(so[0]) : int(so[-1])], dtype=np.float32)
+                else:
+                    block = prediction["score"][start:stop]
+                    flat_scores = np.concatenate(block) if len(block) else np.empty(0, dtype=np.float32)
+                selected.append(flat_scores[target])
+        else:
+            scores = prediction["score"]
+            for start in range(0, n_scores, 256):
+                stop = min(start + 256, n_scores)
+                masks = data["track_is_good_track"][start:stop]
+                targets = data["track_is_trk_muon"][start:stop]
+                if csr_score:
+                    so = np.asarray(prediction["score_offsets"][start : stop + 1], dtype=np.int64)
+                    flat = np.asarray(prediction["score"][int(so[0]) : int(so[-1])], dtype=np.float32)
+                    rel = so - so[0]
+                    block = [flat[rel[i] : rel[i + 1]] for i in range(stop - start)]
+                else:
+                    block = scores[start:stop]
+                selected.extend(
+                    score[target[np.asarray(mask, bool)].astype(bool)]
+                    for mask, target, score in zip(masks, targets, block)
+                )
     signal = np.concatenate(selected)
     return [
         {"tpr_requested": target, "threshold": float(np.quantile(signal, 1 - target))}
@@ -119,18 +148,19 @@ def ensure_predictions(model: Path, test_h5: Path, need_val: bool = True) -> tup
     checkpoint = model if model.is_file() else model / "checkpoints/best.pt"
     run = checkpoint.parents[1]
     eval_tag = test_h5.parent.name
-    predictions = STAGE_DIRS["05_predict"] / run_key(run) / eval_tag
+    predictions = stage_run_dir("05_predict", run_key(run), eval_tag)
     splits = (("val", test_h5.with_name("val.h5")), ("test", test_h5)) if need_val else (("test", test_h5),)
     for split, source in splits:
         output = predictions / f"{split}.h5"
         ready = False
         if output.exists():
             with h5py.File(output, "r") as scores, h5py.File(source, "r") as data:
+                n_scores = int(len(scores["score_offsets"]) - 1) if "score_offsets" in scores else len(scores["score"])
                 ready = (
                     Path(scores.attrs.get("source_h5", "")).resolve() == source.resolve()
                     and Path(scores.attrs.get("checkpoint", "")).resolve() == checkpoint.resolve()
                     and scores.attrs.get("precision") == "float32"
-                    and len(scores["score"]) == len(data["track_is_good_track"])
+                    and n_scores == h5_num_events(data)
                     and output.stat().st_mtime_ns >= max(source.stat().st_mtime_ns, checkpoint.stat().st_mtime_ns)
                 )
         if not ready:
@@ -145,7 +175,7 @@ def ensure_predictions(model: Path, test_h5: Path, need_val: bool = True) -> tup
                     "torch.precision=float32",
                 ],
                 cwd=MODEL_REPO,
-                env={**os.environ, "PYTHONPATH": "src"},
+                env={**os.environ, "PYTHONPATH": f"src:{ROOT / 'src'}"},
                 check=True,
             )
     return run, predictions
@@ -298,31 +328,33 @@ def _event_plot(events, labels, output: Path, com: float, sample: str,
     _save(ax, "event_summary.png", output, com, cms_label)
 
 
-def evaluate_and_plot_model(
-    model: Path,
+def evaluate_predictions(
+    run_tag: str,
+    pred_dir: Path,
     test_h5: Path,
     *,
+    val_h5: Path | None = None,
     dataset_name: str | None = None,
     wp_file: Path | None = None,
-    output_dir: Path | None = None,
+    output_dir: Path,
     cms_label: str = "Private Work",
     local_cache: Path | None = None,
 ) -> dict:
-    """Run full model evaluation on test_h5, write plots and metrics.json, and return metrics."""
+    """Evaluate precomputed val/test score files against dataset H5, write CMS plots and metrics.json."""
     test_h5 = test_h5.resolve()
-    run, predictions = ensure_predictions(model, test_h5, need_val=(wp_file is None))
-    score_h5 = predictions / "test.h5"
+    pred_dir = pred_dir.resolve()
+    score_h5 = pred_dir / "test.h5"
 
     staged_test = stage_h5_to_local(test_h5, local_cache)
     with h5py.File(staged_test, "r") as data, h5py.File(score_h5, "r") as scores:
-        if len(data["track_is_good_track"]) != len(scores["score"]):
+        n_scores = int(len(scores["score_offsets"]) - 1) if "score_offsets" in scores else len(scores["score"])
+        if h5_num_events(data) != n_scores:
             raise ValueError("Predictions cover only part of test.h5; run scripts/05_predict/run.sh on the full split")
 
-    eval_tag = test_h5.parent.name
-    output = output_dir or (STAGE_DIRS["06_eval_model"] / run_key(run) / eval_tag)
-    output.mkdir(parents=True, exist_ok=True)
-
-    cfg = load_config(dataset=dataset_name or infer_dataset_name(test_h5))
+    output_dir.mkdir(parents=True, exist_ok=True)
+    eval_tag = dataset_name or test_h5.parent.name
+    ds_cfg_name = eval_tag if (CONFIGS / "datasets" / f"{eval_tag}.yaml").is_file() else infer_dataset_name(test_h5)
+    cfg = load_config(dataset=ds_cfg_name)
     phase2 = cfg.get("DMR_SAMPLE_FAMILY", "phase2") == "phase2"
     com = float(cfg.get("DMR_COM_ENERGY", "14.0"))
     sample = cfg.get("DMR_SAMPLE_LABEL", r"$\mu^+\mu^- + 200\mathrm{PU}$")
@@ -334,41 +366,42 @@ def evaluate_and_plot_model(
             for r in payload["working_points"]
         ]
     else:
-        staged_val = stage_h5_to_local(test_h5.with_name("val.h5"), local_cache)
-        records = calibrate_working_points(staged_val, predictions / "val.h5")
+        val_src = (val_h5 or test_h5.with_name("val.h5")).resolve()
+        staged_val = stage_h5_to_local(val_src, local_cache)
+        records = calibrate_working_points(staged_val, pred_dir / "val.h5")
 
     h, events, map_label = collect(staged_test, score_h5, records)
     labels = [wp_label(r["tpr_requested"]) for r in records]
     ml_curves = [(label, color, "o") for label, color in zip(labels, WP_COLORS)]
 
-    auc = _roc_plots(h, labels, output, com, sample, cms_label)
-    _score_plot(h, output, com, sample, cms_label)
-    _threshold_plot(h, records, output, com, sample, cms_label)
+    auc = _roc_plots(h, labels, output_dir, com, sample, cms_label)
+    _score_plot(h, output_dir, com, sample, cms_label)
+    _threshold_plot(h, records, output_dir, com, sample, cms_label)
     for xmax, suffix in ((100, "full"), (10, "low")):
         _pt_plot(h, "signal", ml_curves, xmax, "Efficiency", False,
-                 output, f"eff_pt_{suffix}.png", com, cms_label, ymin=0.8)
+                 output_dir, f"eff_pt_{suffix}.png", com, cms_label, ymin=0.8)
         _pt_plot(h, "background", ml_curves, xmax, "Background Rejection", True,
-                 output, f"rej_pt_{suffix}.png", com, cms_label)
+                 output_dir, f"rej_pt_{suffix}.png", com, cms_label)
     _map_plot(h, "signal", map_label, 10, f"Signal Efficiency (ML {map_label})",
-              output, "signal_eff_2d.png", com, cms_label)
+              output_dir, "signal_eff_2d.png", com, cms_label)
     _map_plot(h, "background", map_label, 20, f"Background Rejection (ML {map_label})",
-              output, "bkg_rej_2d.png", com, cms_label, invert=True)
-    _event_plot(events, labels, output, com, sample, phase2, cms_label)
+              output_dir, "bkg_rej_2d.png", com, cms_label, invert=True)
+    _event_plot(events, labels, output_dir, com, sample, phase2, cms_label)
 
     if ("total", "truth") in h:
         truth_curves = [("CMS", "#a83ca8", "s"), *ml_curves]
         for xmax, suffix in ((100, "full"), (10, "low")):
             _pt_plot(h, "truth", truth_curves, xmax, "Truth Muon Efficiency", False,
-                     output, f"truth_eff_pt_{suffix}.png", com, cms_label)
+                     output_dir, f"truth_eff_pt_{suffix}.png", com, cms_label)
             _pt_plot(h, "nontruth", truth_curves, xmax, "Fake Rate", False,
-                     output, f"fake_rate_pt_{suffix}.png", com, cms_label)
+                     output_dir, f"fake_rate_pt_{suffix}.png", com, cms_label)
         for base, title, xmax, stem in (("truth", "Truth Muon Efficiency", 10, "truth_eff"),
                                         ("nontruth", "Fake Rate", 20, "fake_rate")):
-            _map_plot(h, base, "CMS", xmax, title, output, f"{stem}_cms_2d.png", com, cms_label)
-            _map_plot(h, base, map_label, xmax, title, output, f"{stem}_ml_2d.png", com, cms_label)
+            _map_plot(h, base, "CMS", xmax, title, output_dir, f"{stem}_cms_2d.png", com, cms_label)
+            _map_plot(h, base, map_label, xmax, title, output_dir, f"{stem}_ml_2d.png", com, cms_label)
 
     summary = {
-        "run": str(run),
+        "run": run_tag,
         "test_h5": str(test_h5),
         "eval_dataset": eval_tag,
         "events": len(events["tracks"]),
@@ -384,6 +417,33 @@ def evaluate_and_plot_model(
             for record, label in zip(records, labels)
         ],
     }
-    (output / "metrics.json").write_text(json.dumps(summary, indent=2) + "\n")
-    print(output / "metrics.json")
+    (output_dir / "metrics.json").write_text(json.dumps(summary, indent=2) + "\n")
+    print(output_dir / "metrics.json")
     return summary
+
+
+def evaluate_and_plot_model(
+    model: Path,
+    test_h5: Path,
+    *,
+    dataset_name: str | None = None,
+    wp_file: Path | None = None,
+    output_dir: Path | None = None,
+    cms_label: str = "Private Work",
+    local_cache: Path | None = None,
+) -> dict:
+    """Ensure Stage 05 predictions exist for `model`, then evaluate and write CMS plots + metrics.json."""
+    test_h5 = test_h5.resolve()
+    run, predictions = ensure_predictions(model, test_h5, need_val=(wp_file is None))
+    eval_tag = test_h5.parent.name
+    output = output_dir or stage_run_dir("06_eval_model", run_key(run), eval_tag)
+    return evaluate_predictions(
+        run_tag=str(run),
+        pred_dir=predictions,
+        test_h5=test_h5,
+        dataset_name=dataset_name or eval_tag,
+        wp_file=wp_file,
+        output_dir=output,
+        cms_label=cms_label,
+        local_cache=local_cache,
+    )

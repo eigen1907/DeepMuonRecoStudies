@@ -1,7 +1,0 @@
-exp_name: ${dataset}
-condor:
-  flavour: tomorrow
-hydra_args:
-  - exp=${dataset}
-  - optim.max_epochs=100
-  - torch.precision=float32

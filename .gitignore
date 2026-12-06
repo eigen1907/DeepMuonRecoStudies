@@ -1,10 +1,11 @@
 # DeepMuonRecoStudies
 .ipynb_checkpoints/
-docs/
 
 # Study datasets, models, predictions and figures
 /output
 .condor_logs/
+logs/
+x509up*
 
 # Large analysis files
 *.root

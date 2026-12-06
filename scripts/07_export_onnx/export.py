@@ -14,7 +14,7 @@ from muonly.utils.onnx import Phase2NoHitModelWrapper
 
 
 ROOT = Path(__file__).resolve().parents[2]
-RUN = ROOT / "output/04_model/phase2-mc/baseline-01"
+RUN = ROOT / "output/04_model/phase2-mc/lca"
 OBJECTS = ("tracker_track", "dt_segment", "csc_segment", "gem_segment")
 INPUT_NAMES = [key for name in OBJECTS for key in (name, f"{name}_data_mask")]
 
@@ -59,10 +59,35 @@ def load_model(run_dir: Path = RUN):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, default=RUN,
-                        help="Model run directory or checkpoints/best.pt path")
+                        help="Model run directory (muonly or propagator) or checkpoint path")
+    parser.add_argument("--matcher", default=None,
+                        help="For propagator runs: matcher name (e.g. h128x4_pw50_g2, topk_2d; default: best in summary.json)")
     parser.add_argument("--output", type=Path, default=None,
                         help="Output directory or .onnx file path (default: output/07_onnx/<exp>/<run>/model.onnx)")
     args = parser.parse_args()
+
+    # Auto-detect Physics-informed Surrogate Propagator + Matcher runs (propagator.pt present)
+    model_dir = args.model.resolve()
+    if model_dir.is_dir() and (model_dir / "propagator.pt").is_file():
+        from studies.propagator.export_onnx import export_and_verify
+
+        prop_ckpt = model_dir / "propagator.pt"
+        summary = json.loads((model_dir / "summary.json").read_text()) if (model_dir / "summary.json").is_file() else {}
+        arch = summary.get("arch") or torch.load(prop_ckpt, map_location="cpu", weights_only=True)["arch"]
+        matcher_name = args.matcher or summary.get("best_matcher_999") or "topk_2d"
+        matcher_ckpt = None if matcher_name == "topk_2d" else (model_dir / f"matcher_{matcher_name}.pt")
+        if matcher_ckpt is not None and not matcher_ckpt.is_file():
+            raise FileNotFoundError(f"Matcher checkpoint not found: {matcher_ckpt}")
+        rel_name = f"{model_dir.name}__{matcher_name}"
+        if args.output is None:
+            out_onnx = ROOT / "output/07_onnx" / model_dir.parent.name / rel_name / "model.onnx"
+        elif args.output.suffix == ".onnx":
+            out_onnx = args.output
+        else:
+            out_onnx = args.output / "model.onnx"
+        info = export_and_verify(arch=arch, prop_ckpt=prop_ckpt, matcher_ckpt=matcher_ckpt, output_path=out_onnx)
+        print(json.dumps(info, indent=2))
+        return
 
     torch.set_num_threads(1)
     run_root, checkpoint_path = resolve_checkpoint(args.model)

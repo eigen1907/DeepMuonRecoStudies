@@ -19,13 +19,18 @@ phase2_raw:
   dir: /eos/user/${user_initial}/${user}/deepmuonreco/output/01_sample/phase2-mc
   default_file: /eos/user/${user_initial}/${user}/deepmuonreco/output/01_sample/phase2-mc/41ea10ad-0471-4681-8bb1-140d3759674a.root
 
-# Stage H5 files via xrdcp to worker NVMe scratch (avoids slow EOS FUSE vlen seeks).
-# CERN Batch auto-scales RequestCpus = ceil(RequestMemory / 3 GB); per-dataset overrides
-# live under configs/datasets/*.yaml.
+benchmark_inputs:
+  phase2-mc: /eos/user/${user_initial}/${user}/deepmuonreco/output/01_sample/phase2-mc/41ea10ad-0471-4681-8bb1-140d3759674a.root
+  run3-mc: /eos/user/${user_initial}/${user}/deepmuonreco/output/01_sample/run3-mc/output_0.root
+  run3-data: /eos/user/${user_initial}/${user}/deepmuonreco/output/01_sample/run3-data/5d85699b-1869-46ba-9829-890bdb04bca3.root
+
+# Stage Flat CSR H5 files via xrdcp to worker NVMe scratch.
+# CERN Batch auto-scales RequestCpus = ceil(RequestMemory / 3 GB); per-dataset and
+# per-experiment overrides live under configs/datasets/ and configs/experiments/.
 condor:
   flavour: workday
-  memory: 48GB
-  cpus: 8
-  disk: 290GB
+  memory: 18GB
+  cpus: 6
+  disk: 190GB
   min_gpu_cc: "7.0"
   stage_data: true

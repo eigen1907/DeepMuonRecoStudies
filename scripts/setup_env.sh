@@ -20,7 +20,7 @@ bundle="${DMR_ENV_BUNDLE:-$eos_base/env/deepmuonreco-env.tar.zst}"
 stage="/tmp/${USER}/deepmuonreco-env"
 
 # Ensure unified EOS output root and stage subdirectories exist
-mkdir -p "$output_root"/{01_sample,02_dataset,03_eval_dataset,04_model,05_predict,06_eval_model,07_onnx,09_eval_cmssw}
+mkdir -p "$output_root"/{01_sample,02_dataset,03_eval_dataset,04_model,05_predict,06_eval_model,07_onnx,08_eval_cmssw}
 
 if [[ -L "$studies/output" || ! -e "$studies/output" ]]; then
   ln -sfn "$output_root" "$studies/output"

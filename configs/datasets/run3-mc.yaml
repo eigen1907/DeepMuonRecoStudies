@@ -11,6 +11,7 @@ cmssw:
   era: Run3_2024
   global_tag: 140X_mcRun3_2024_realistic_v26
   geometry: "DB:Extended"
+  premix_list: ${studies_dir}/metadata/inputs/run3-premix-2024.txt
 
 split:
   train: 150000
@@ -18,6 +19,8 @@ split:
   test: 50000
   seed: 42
 
+# Flat CSR (lzf) total size: ~26 GiB
 condor:
-  memory: 24GB
-  disk: 60GB
+  cpus: 4
+  memory: 16GB
+  disk: 45GB

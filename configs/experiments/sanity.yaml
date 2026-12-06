@@ -1,3 +1,5 @@
+family: attention
+description: "Fast sanity-check run (DeepMuonReco / muonly)"
 exp_name: ${dataset}
 condor:
   flavour: microcentury

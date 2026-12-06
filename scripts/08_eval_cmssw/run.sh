@@ -1,30 +1,51 @@
 #!/usr/bin/env bash
-# Stage 09: Run baseline vs CPU/CUDA ONNX Phase-2 RECO benchmark in CMSSW and plot timing.
+# Stage 08: Run baseline vs CPU/CUDA ONNX Phase-2 RECO benchmark in CMSSW and plot timing.
 #
 # Usage:
-#   bash scripts/09_eval_cmssw/run.sh CASE|all [RAW_INPUT] [EVENTS=100] [THRESHOLD=auto]
+#   bash scripts/08_eval_cmssw/run.sh CASE|all [RAW_INPUT] [EVENTS=100] [THRESHOLD=auto]
 #
 # Optional environment overrides:
-#   RUN=phase2-mc/baseline-01       Model run key (<train_dataset>/<run>) under output/07_onnx/
-#   DATASET=phase2-mc               Eval dataset label under output/09_eval_cmssw/<train_dataset>/<run>/
+#   RUN=phase2-mc/lca               Model run key (<train_dataset>/<model>) under output/07_onnx/
+#   DATASET=phase2-mc               Eval dataset label (phase2-mc | run3-mc | run3-data)
 #   MODEL_PATH=/path/to/model.onnx  Explicit ONNX model path override
 set -eo pipefail
 
 studies=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 workspace=$(dirname -- "$studies")
-run_key=${RUN:-phase2-mc/baseline-01}
+run_key=${RUN:-phase2-mc/lca}
 train_dataset=${run_key%%/*}
 eval_dataset=${DATASET:-$train_dataset}
 # shellcheck source=../../configs/load.sh
 source "$studies/configs/load.sh" "$eval_dataset"
 
 mode=${1:-}
-input=${2:-${DMR_PHASE2_RAW_DEFAULT:-}}
-events=${3:-100}
+default_input=$(PYTHONPATH="$studies/src" python3 - "$eval_dataset" <<'PY'
+import sys
+from studies.config import load_yaml_config
+cfg = load_yaml_config(dataset=sys.argv[1])
+b = cfg["site"].get("benchmark_inputs", {})
+print(b.get(sys.argv[1], cfg["site"].get("phase2_raw", {}).get("default_file", "")))
+PY
+)
+input=${2:-$default_input}
+events=${3:-$([[ "$eval_dataset" == run3-* ]] && echo 1000 || echo 100)}
 threshold=${4:-}
+cmssw_ver="${DMR_CMSSW_VERSION:-CMSSW_14_0_9}"
+if [[ "$eval_dataset" == run3-* ]]; then
+  bench_cfg="$studies/scripts/08_eval_cmssw/benchmark_run3_cfg.py"
+  is_data=$([[ "$eval_dataset" == "run3-data" ]] && echo 1 || echo 0)
+  extra_cfg_args=("isData=$is_data" "globalTag=${DMR_GLOBAL_TAG:-}")
+else
+  bench_cfg="$studies/scripts/08_eval_cmssw/benchmark_cfg.py"
+  extra_cfg_args=()
+fi
 
 model_path=${MODEL_PATH:-$studies/output/07_onnx/$run_key/model.onnx}
-eval_root="$studies/output/09_eval_cmssw/$run_key/$eval_dataset"
+if [[ "$eval_dataset" == "$train_dataset" ]]; then
+  eval_root="$studies/output/08_eval_cmssw/$run_key"
+else
+  eval_root="$studies/output/08_eval_cmssw/$run_key/on_$eval_dataset"
+fi
 runs_root="$eval_root/runs"
 plots_root="$eval_root/plots"
 
@@ -89,12 +110,12 @@ for run_mode in "${modes[@]}"; do
   (
     export SCRAM_ARCH=el9_amd64_gcc12
     source /cvmfs/cms.cern.ch/cmsset_default.sh
-    cd "$workspace/cmssw/$area/CMSSW_14_0_9/src"
+    cd "$workspace/cmssw/$area/$cmssw_ver/src"
     eval "$(scram runtime -sh)"
     cd "$output"
-    if ! /usr/bin/time -v -o time.txt cmsRun "$studies/scripts/09_eval_cmssw/benchmark_cfg.py" \
+    if ! /usr/bin/time -v -o time.txt cmsRun "$bench_cfg" \
       "mode=$run_mode" "inputFiles=$input" "maxEvents=$events" \
-      "threshold=$threshold" "modelPath=$model_path" > run.log 2>&1; then
+      "threshold=$threshold" "modelPath=$model_path" "${extra_cfg_args[@]}" > run.log 2>&1; then
       tail -n 30 run.log >&2
       echo "Full log: $output/run.log" >&2
       exit 1
@@ -119,9 +140,9 @@ if [[ "$mode" == all && "$events" != 0 ]]; then
   (
     export SCRAM_ARCH=el9_amd64_gcc12
     source /cvmfs/cms.cern.ch/cmsset_default.sh
-    cd "$workspace/cmssw/base/CMSSW_14_0_9/src"
+    cd "$workspace/cmssw/base/$cmssw_ver/src"
     eval "$(scram runtime -sh)"
-    python3 "$studies/scripts/09_eval_cmssw/plot.py" \
+    python3 "$studies/scripts/08_eval_cmssw/plot.py" \
       --input "$runs_root" --output "$plots_root"
   )
 else

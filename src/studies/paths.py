@@ -25,7 +25,7 @@ STAGE_DIRS = {
     "05_predict": OUTPUT / "05_predict",
     "06_eval_model": OUTPUT / "06_eval_model",
     "07_onnx": OUTPUT / "07_onnx",
-    "09_eval_cmssw": OUTPUT / "09_eval_cmssw",
+    "08_eval_cmssw": OUTPUT / "08_eval_cmssw",
 }
 
 DEFAULT_DATASET_TAG = "phase2-mc"
@@ -43,23 +43,34 @@ def run_key(run_root: Path) -> Path:
     return Path(run_root.parent.name) / run_root.name
 
 
+def stage_run_dir(stage: str, run_ref: str | Path, eval_dataset: str | None = None) -> Path:
+    """Return output/<stage>/<dataset>/<model> (adds on_<eval_dataset>/ only for cross-dataset eval)."""
+    rel = Path(run_ref)
+    base = STAGE_DIRS[stage] / rel
+    train_ds = rel.parts[0] if len(rel.parts) >= 2 else None
+    if eval_dataset and train_ds and eval_dataset != train_ds:
+        return base / f"on_{eval_dataset}"
+    return base
+
+
 def load_working_point(
     run_ref: str | Path,
     eval_dataset: str = DEFAULT_DATASET_TAG,
     tpr: float = 0.999,
     model_path: Path | None = None,
 ) -> float | None:
-    """Look up a calibrated probability threshold from onnx_meta.json or metrics.json."""
+    """Look up a calibrated probability threshold from working_points.json, onnx_meta.json, or metrics.json."""
     rel = Path(run_ref)
     candidates: list[Path] = []
     if model_path is not None:
+        candidates.append(Path(model_path).with_name("working_points.json"))
         candidates.append(Path(model_path).with_name("onnx_meta.json"))
     candidates.extend([
+        STAGE_DIRS["07_onnx"] / rel / "working_points.json",
         STAGE_DIRS["07_onnx"] / rel / "onnx_meta.json",
-        STAGE_DIRS["06_eval_model"] / rel / eval_dataset / "metrics.json",
+        stage_run_dir("06_eval_model", rel, eval_dataset) / "metrics.json",
         STAGE_DIRS["06_eval_model"] / rel / "metrics.json",
-        STAGE_DIRS["06_eval_model"] / rel.name / eval_dataset / "metrics.json",
-        STAGE_DIRS["06_eval_model"] / rel.name / "metrics.json",
+        STAGE_DIRS["06_eval_model"] / rel / eval_dataset / "metrics.json",
     ])
     for path in candidates:
         if not path.is_file():
@@ -74,7 +85,7 @@ def load_working_point(
 def _cli() -> int:
     parser = argparse.ArgumentParser(description="Path and working-point lookup helper.")
     parser.add_argument("--working-point", dest="run_ref", default=None,
-                        help="Model run key (e.g. phase2-mc/baseline-01)")
+                        help="Model run key (e.g. phase2-mc/lca)")
     parser.add_argument("--dataset", default=DEFAULT_DATASET_TAG)
     parser.add_argument("--model-path", type=Path, default=None)
     parser.add_argument("--tpr", type=float, default=0.999)

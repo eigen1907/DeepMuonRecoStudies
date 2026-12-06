@@ -6,7 +6,7 @@
 #
 # Options:
 #   --dataset NAME       Dataset config under configs/datasets/ (default: phase2-mc)
-#   --experiment NAME    Experiment preset under configs/experiments/ (default|100ep|sanity)
+#   --experiment NAME    Experiment preset under configs/experiments/ (default|sanity)
 #   --data-dir PATH      Override directory containing train.h5 and val.h5
 #   --output-dir PATH    Override EOS directory for saved runs
 #   --flavour NAME       HTCondor JobFlavour (default from site/experiment config)
@@ -121,6 +121,7 @@ submit_cmd=(
   condor_submit
   "condor_dir=$condor_dir"
   "code_dir=$code_dir"
+  "studies_dir=$studies"
   "data_dir=$data_dir"
   "output_dir=$output_dir"
   "env_bundle=$env_bundle"

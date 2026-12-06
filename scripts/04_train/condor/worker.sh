@@ -62,6 +62,10 @@ if [[ "${DMR_STAGE_DATA:-1}" == "1" ]]; then
   LOCAL_DATA_DIR="$SCRATCH/data"
   mkdir -p "$LOCAL_DATA_DIR"
   eos_stage "$DMR_DATA_DIR/train.h5" "$LOCAL_DATA_DIR/train.h5"
+  for part in "$DMR_DATA_DIR/train_part"*.h5 "$DMR_DATA_DIR/val_part"*.h5; do
+    [[ -f "$part" ]] || continue
+    eos_stage "$part" "$LOCAL_DATA_DIR/$(basename "$part")"
+  done
   eos_stage "$DMR_DATA_DIR/val.h5" "$LOCAL_DATA_DIR/val.h5"
   [[ -s "$LOCAL_DATA_DIR/train.h5" && -s "$LOCAL_DATA_DIR/val.h5" ]] || {
     echo "ERROR: Staged train.h5 or val.h5 is missing/empty in $LOCAL_DATA_DIR" >&2
@@ -110,9 +114,62 @@ trap sync_results EXIT
 
 echo "=== Starting DeepMuonReco training ==="
 cd "$DMR_CODE_DIR"
-export PYTHONPATH="$DMR_CODE_DIR/src"
+HYDRA_EXTRA=()
+if [[ -n "${DMR_STUDIES_DIR:-}" && -d "$DMR_STUDIES_DIR/src" ]]; then
+  export PYTHONPATH="$DMR_CODE_DIR/src:$DMR_STUDIES_DIR/src"
+  if [[ -d "$DMR_STUDIES_DIR/configs/hydra" ]]; then
+    HYDRA_EXTRA=(--config-dir "$DMR_STUDIES_DIR/configs/hydra")
+  fi
+else
+  export PYTHONPATH="$DMR_CODE_DIR/src"
+fi
 "$PYTHON" "$DMR_CODE_DIR/scripts/train.py" \
+  "${HYDRA_EXTRA[@]}" \
   "paths.data_dir=$DATA_DIR" \
   "paths.log_dir=$LOCAL_LOG_DIR" \
   "torch.num_threads=${OMP_NUM_THREADS:-8}" \
   "$@"
+
+if [[ "${DMR_AUTO_PREDICT:-1}" == "1" && -n "${DMR_STUDIES_DIR:-}" && -f "$DMR_STUDIES_DIR/scripts/05_predict/predict.py" ]]; then
+  echo "=== Auto Stage 05: Predicting val & test splits ==="
+  PRED_OUT_ROOT="$(dirname "$DMR_OUTPUT_DIR")/05_predict"
+  EVAL_TAG="$(basename "$DMR_DATA_DIR")"
+  if [[ "${DMR_STAGE_DATA:-1}" == "1" && -f "$DMR_DATA_DIR/test.h5" && ! -f "$DATA_DIR/test.h5" ]]; then
+    eos_stage "$DMR_DATA_DIR/test.h5" "$DATA_DIR/test.h5"
+    for part in "$DMR_DATA_DIR/test_part"*.h5; do
+      [[ -f "$part" ]] || continue
+      eos_stage "$part" "$DATA_DIR/$(basename "$part")"
+    done
+  fi
+  for exp_dir in "$LOCAL_LOG_DIR"/*; do
+    [[ -d "$exp_dir" ]] || continue
+    exp_name=$(basename "$exp_dir")
+    [[ "$exp_name" == ".aim" ]] && continue
+    for run_dir in "$exp_dir"/*; do
+      ckpt="$run_dir/checkpoints/best.pt"
+      [[ -f "$ckpt" ]] || continue
+      run_name=$(basename "$run_dir")
+      rel_pred="$exp_name/$run_name"
+      [[ "$EVAL_TAG" != "$exp_name" ]] && rel_pred="$rel_pred/on_$EVAL_TAG"
+      local_pred="$SCRATCH/pred/$rel_pred"
+      eos_ckpt="$DMR_OUTPUT_DIR/$exp_name/$run_name/checkpoints/best.pt"
+      for sp in val test; do
+        [[ -f "$DATA_DIR/${sp}.h5" ]] || continue
+        "$PYTHON" "$DMR_STUDIES_DIR/scripts/05_predict/predict.py" \
+          -c "$ckpt" -s "$sp" \
+          --source-h5-label "$DMR_DATA_DIR/${sp}.h5" \
+          --ckpt-label "$eos_ckpt" \
+          "paths.${sp}_file=$DATA_DIR/${sp}.h5" \
+          "paths.prediction_dir=$local_pred" \
+          "torch.precision=float32" \
+          "torch.device=cuda" || echo "WARNING: Stage 05 predict ($sp) failed for $run_name" >&2
+      done
+      if [[ -d "$local_pred" ]]; then
+        dst_pred="$PRED_OUT_ROOT/$rel_pred"
+        mkdir -p "$dst_pred"
+        cp -a "$local_pred/." "$dst_pred/"
+        echo "Synced Stage 05 predictions -> $dst_pred"
+      fi
+    done
+  done
+fi

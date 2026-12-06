@@ -14,7 +14,7 @@ request_disk = $(disk:300GB)
 should_transfer_files = YES
 when_to_transfer_output = ON_EXIT
 
-environment = "DMR_CODE_DIR=$(code_dir) DMR_DATA_DIR=$(data_dir) DMR_OUTPUT_DIR=$(output_dir) DMR_ENV_BUNDLE=$(env_bundle) DMR_STAGE_DATA=$(stage_data:1) OMP_NUM_THREADS=$(cpus:8)"
+environment = "DMR_CODE_DIR=$(code_dir) DMR_STUDIES_DIR=$(studies_dir) DMR_DATA_DIR=$(data_dir) DMR_OUTPUT_DIR=$(output_dir) DMR_ENV_BUNDLE=$(env_bundle) DMR_STAGE_DATA=$(stage_data:1) OMP_NUM_THREADS=$(cpus:8)"
 
 output = $(log_dir)/$(job_name:train)_$(ClusterId)_$(ProcId).out
 error = $(log_dir)/$(job_name:train)_$(ClusterId)_$(ProcId).err

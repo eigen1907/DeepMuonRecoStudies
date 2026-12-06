@@ -48,6 +48,8 @@ def run(
     ckpt_path: Path,
     split: str,
     args_list: list[str],
+    source_h5_label: Path | None = None,
+    ckpt_label: Path | None = None,
 ) -> None:
     """ """
     run_dir = ckpt_path.parents[1]
@@ -84,7 +86,11 @@ def run(
 
     input_path = Path(config.paths[f"{split}_file"])
     with h5.File(input_path, "r") as input_file:
-        total_events = len(next(iter(input_file.values())))
+        total_events = (
+            len(input_file["track_offsets"]) - 1
+            if "track_offsets" in input_file
+            else len(next(iter(input_file.values())))
+        )
     limit = TrackerTrackSelectionDataset._get_stop(
         max_events=config.data_load[f"{split}_max_events"], total=total_events
     )
@@ -105,8 +111,8 @@ def run(
     # --------------------------------------------------------------------------
     partial_path = output_path.with_name(f"{split}.partial.h5")
     with h5.File(partial_path, "w") as output_file:
-        output_file.attrs["source_h5"] = str(input_path.resolve())
-        output_file.attrs["checkpoint"] = str(ckpt_path.resolve())
+        output_file.attrs["source_h5"] = str((source_h5_label or input_path).resolve())
+        output_file.attrs["checkpoint"] = str((ckpt_label or ckpt_path).resolve())
         output_file.attrs["precision"] = str(config.torch.precision)
         scores = output_file.create_dataset(
             name="score",
@@ -173,6 +179,18 @@ def main() -> None:
         choices=["train", "val", "test"],
         default="test",
         help="Which data split to predict on (e.g., 'test')",
+    )
+    parser.add_argument(
+        "--source-h5-label",
+        type=Path,
+        default=None,
+        help="Optional canonical source_h5 path stored in output attrs (useful when reading staged scratch).",
+    )
+    parser.add_argument(
+        "--ckpt-label",
+        type=Path,
+        default=None,
+        help="Optional canonical checkpoint path stored in output attrs.",
     )
     args, unknown_args = parser.parse_known_args()
 

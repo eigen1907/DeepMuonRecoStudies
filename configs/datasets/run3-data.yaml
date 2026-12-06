@@ -18,6 +18,8 @@ split:
   test: 50000
   seed: 42
 
+# Flat CSR (lzf) total size: ~27 GiB
 condor:
-  memory: 24GB
-  disk: 60GB
+  cpus: 4
+  memory: 16GB
+  disk: 45GB

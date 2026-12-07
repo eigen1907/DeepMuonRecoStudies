@@ -161,13 +161,20 @@ def _apply_cms_label(ax, cms_label: str, com: float | None) -> None:
         hep.cms.label(cms_label, ax=ax, data=False, com=com, fontsize=24)
 
 
+def _format_roc_label(label: str, auroc: float) -> str:
+    if label.endswith(")"):
+        return f"{label[:-1]}, AUC={auroc:.3f})"
+    return f"{label} (AUC={auroc:.3f})"
+
+
 def plot_roc_comparison(
     entries: list[dict],
     output: Path,
     *,
     cms_label: str = "Private Work",
     com: float | None = None,
-    legend_title: str = "Latent Cross-Attention",
+    legend_title: str = "Muon Gun Simulation",
+    model_name: str | None = None,
     xmin: float = 0.970,
     ymin: float | None = None,
     roc_wps: tuple[float, ...] = (0.99, 0.999),
@@ -183,7 +190,7 @@ def plot_roc_comparison(
         ax.plot(
             tpr[mask], tnr[mask],
             color=color, lw=2.6, zorder=4,
-            label=f"{item['label']} (AUC={item['auroc']:.3f})",
+            label=_format_roc_label(item["label"], item["auroc"]),
         )
         for wp in roc_wps:
             r_wp = float(np.interp(wp, tpr, tnr))
@@ -197,7 +204,7 @@ def plot_roc_comparison(
     if ymin is None:
         lowest = min(r_vals_for_ylim) if r_vals_for_ylim else 0.70
         # Leave clean space below the lowest horizontal dotted guide for the lower-left legend
-        ymin = max(0.0, np.floor((lowest - 0.18) * 20.0) / 20.0)
+        ymin = max(0.0, np.floor((lowest - 0.20) * 20.0) / 20.0)
 
     ax.set(
         xlim=(xmin, 1.000),
@@ -206,13 +213,14 @@ def plot_roc_comparison(
         ylabel="Background Rejection Rate",
     )
     ax.tick_params(axis="both", which="major", labelsize=20)
+    full_title = f"{legend_title}\n{model_name}" if model_name else legend_title
     leg = ax.legend(
         loc="lower left",
-        bbox_to_anchor=(0.02, 0.03),
+        bbox_to_anchor=(0.02, 0.025),
         frameon=False,
-        fontsize=19,
-        title=legend_title,
-        title_fontsize=21,
+        fontsize=18,
+        title=full_title,
+        title_fontsize=20,
         handlelength=1.8,
     )
     leg._legend_box.align = "left"
@@ -230,7 +238,8 @@ def plot_rejection_vs_pt(
     *,
     cms_label: str = "Private Work",
     com: float | None = None,
-    legend_title: str = "Dataset",
+    legend_title: str = "Muon Gun Simulation",
+    model_name: str | None = None,
     legend_pos: str = "auto",
 ) -> None:
     fig, ax = plt.subplots(figsize=(10, 9.2))
@@ -285,23 +294,24 @@ def plot_rejection_vs_pt(
         or (legend_pos == "auto" and bool(high_pt_vals) and max(high_pt_vals) < 0.72 and bool(low_pt_vals) and min(low_pt_vals) < 0.25)
     )
     if use_top:
-        m_loc, m_anchor = "upper left", (0.24, 0.97)
-        w_loc, w_anchor = "upper right", (0.98, 0.97)
+        m_loc, m_anchor = "upper left", (0.14, 0.98)
+        w_loc, w_anchor = "upper right", (0.98, 0.98)
     else:
         m_loc, m_anchor = "lower left", (0.02, 0.03)
         w_loc, w_anchor = "lower right", (0.98, 0.03)
 
+    full_title = f"{legend_title}\n{model_name}" if model_name else legend_title
     leg_models = ax.legend(
         handles=model_handles,
         loc=m_loc,
         bbox_to_anchor=m_anchor,
         frameon=False,
-        fontsize=19,
-        title=legend_title,
-        title_fontsize=21,
+        fontsize=18,
+        title=full_title,
+        title_fontsize=19,
         handlelength=2.0,
     )
-    leg_models._legend_box.align = "center"
+    leg_models._legend_box.align = "left"
     ax.add_artist(leg_models)
 
     leg_wps = ax.legend(
@@ -309,10 +319,10 @@ def plot_rejection_vs_pt(
         loc=w_loc,
         bbox_to_anchor=w_anchor,
         frameon=False,
-        fontsize=19,
+        fontsize=18,
         title=r"Working Point, $\varepsilon_{\mathrm{S}}$",
-        title_fontsize=21,
-        handlelength=2.4,
+        title_fontsize=19,
+        handlelength=2.2,
     )
     leg_wps._legend_box.align = "center"
 
@@ -338,8 +348,9 @@ def main() -> int:
     ap.add_argument("--name", default=None, help="Subdirectory name under output/06_eval_model/compare/")
     ap.add_argument("--output", type=Path, default=None, help="Explicit output directory override")
     ap.add_argument("--cms-label", default="Private Work")
-    ap.add_argument("--roc-title", default="Latent Cross-Attention", help="Legend title for roc_comparison.png")
-    ap.add_argument("--pt-title", default="Dataset", help="Model/dataset legend title for rejection_vs_pt.png")
+    ap.add_argument("--roc-title", default="Muon Gun Simulation", help="Legend title for roc_comparison.png")
+    ap.add_argument("--pt-title", default="Muon Gun Simulation", help="Model/dataset legend title for rejection_vs_pt.png")
+    ap.add_argument("--model-name", default=None, help="Optional model name subtitle shown under legend title")
     ap.add_argument("--roc-xmin", type=float, default=0.970)
     ap.add_argument("--roc-ymin", type=float, default=None)
     ap.add_argument("--pt-legend-pos", choices=("auto", "bottom", "top"), default="auto")
@@ -384,6 +395,7 @@ def main() -> int:
         cms_label=args.cms_label,
         com=com,
         legend_title=args.roc_title,
+        model_name=args.model_name,
         xmin=args.roc_xmin,
         ymin=args.roc_ymin,
     )
@@ -393,6 +405,7 @@ def main() -> int:
         cms_label=args.cms_label,
         com=com,
         legend_title=args.pt_title,
+        model_name=args.model_name,
         legend_pos=args.pt_legend_pos,
     )
 

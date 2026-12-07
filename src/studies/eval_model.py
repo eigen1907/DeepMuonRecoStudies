@@ -90,8 +90,12 @@ def collect(data_h5: Path, score_h5: Path, records: list[dict]):
     return h, {name: np.concatenate(parts) for name, parts in events.items()}, map_label
 
 
-def calibrate_working_points(val_h5: Path, val_score_h5: Path) -> list[dict]:
-    """Calibrate the 95% / 99% / 99.9% signal-efficiency thresholds on validation scores."""
+def calibrate_working_points(
+    val_h5: Path,
+    val_score_h5: Path,
+    targets: tuple[float, ...] = (0.95, 0.99, 0.999),
+) -> list[dict]:
+    """Calibrate signal-efficiency thresholds on validation scores."""
     selected = []
     with h5py.File(val_h5, "r") as data, h5py.File(val_score_h5, "r") as prediction:
         csr_score = "score_offsets" in prediction
@@ -138,7 +142,7 @@ def calibrate_working_points(val_h5: Path, val_score_h5: Path) -> list[dict]:
     signal = np.concatenate(selected)
     return [
         {"tpr_requested": target, "threshold": float(np.quantile(signal, 1 - target))}
-        for target in (0.95, 0.99, 0.999)
+        for target in targets
     ]
 
 

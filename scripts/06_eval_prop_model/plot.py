@@ -56,6 +56,7 @@ import torch
 from studies.config import load_config
 from studies.h5_io import stage_h5_to_local
 from studies.paths import STAGE_DIRS
+from studies.plot_style import new_figure, save_figure
 from studies.propagator.matchers import compute_pair_geometry, score_topk_matcher
 from studies.propagator.models import build_propagator
 from studies.propagator.physics import (
@@ -101,10 +102,9 @@ MAG_SPECS: list[tuple[str, str, str, tuple[float, float]]] = [
     ("delta_r_dir", r"Direction $\Delta R_{\mathrm{dir}}(\eta, \phi)$", "delta_r_dir.png", (0.0, 0.08)),
 ]
 def _save_cms(ax, path: Path, com: float, cms_label: str, data: bool = False) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    hep.cms.label(cms_label, ax=ax, data=data, com=com, fontsize=24)
-    ax.figure.savefig(path, dpi=150, bbox_inches="tight")
-    plt.close(ax.figure)
+    fs = 20 if ax.figure.get_size_inches()[0] <= 8.5 else 24
+    hep.cms.label(cms_label, ax=ax, data=data, com=com, fontsize=fs)
+    save_figure(ax.figure, path)
 
 
 def _benchmark_cpu_1thread(model: torch.nn.Module, n_tracks: int = 1350) -> float:
@@ -627,7 +627,7 @@ def plot_single_propagator(
     # 01_residuals: 10 clean single-panel (10, 8) CMS histograms — ZERO titles
     # =========================================================================
     # 1. Reachability score distribution
-    fig, ax = plt.subplots(figsize=(10, 8))
+    fig, ax = new_figure("single")
     bins_r = np.linspace(0.0, 1.0, 51)
     ymax = 1.0
     for vals, label, col in (
@@ -651,7 +651,7 @@ def plot_single_propagator(
 
     # 2..10. Nine continuous variable residuals (NO np.clip spikes, generous top headroom!)
     for k, xlabel, fname, (lo, hi) in RES_SPECS:
-        fig, ax = plt.subplots(figsize=(10, 8))
+        fig, ax = new_figure("single")
         bins = np.linspace(lo, hi, 81)
         a_all, a_mu = arr["res_all"][k], arr["res_mu"][k]
         ymax = 1e-2
@@ -685,7 +685,7 @@ def plot_single_propagator(
 
     # 11..13. Non-negative magnitude histograms: 3D distance [cm] + CMS Delta R(eta, phi)
     for k, xlabel, fname, (lo, hi) in MAG_SPECS:
-        fig, ax = plt.subplots(figsize=(10, 8))
+        fig, ax = new_figure("single")
         bins = np.linspace(lo, hi, 81)
         a_all, a_mu = arr["res_all"][k], arr["res_mu"][k]
         ymax = 1e-2
@@ -731,7 +731,7 @@ def plot_single_propagator(
         t_v, p_v = arr["pvt_true"][k], arr["pvt_pred"][k]
         if len(t_v) == 0:
             continue
-        fig, ax = plt.subplots(figsize=(10, 8))
+        fig, ax = new_figure("single")
         _, _, _, im = ax.hist2d(t_v, p_v, bins=85, range=[[lo, hi], [lo, hi]], norm=LogNorm(), cmap="viridis")
         ax.plot([lo, hi], [lo, hi], color=CMS_RED, ls="--", lw=1.8, alpha=0.9, label="y = x")
         ax.set_xlim(lo, hi)
@@ -752,7 +752,7 @@ def plot_single_propagator(
     x = np.arange(N_SURFACES)
 
     # 1. Per-station position accuracy
-    fig, ax = plt.subplots(figsize=(10, 8))
+    fig, ax = new_figure("single")
     b_med = [float(np.median(a)) if len(a) else np.nan for a in arr["bend_st"]]
     b_p95 = [float(np.quantile(a, 0.95)) if len(a) else np.nan for a in arr["bend_st"]]
     n_med = [float(np.median(a)) if len(a) else np.nan for a in arr["nonb_st"]]
@@ -772,7 +772,7 @@ def plot_single_propagator(
     _save_cms(ax, det_dir / "station_position.png", com, cms_label)
 
     # 2. Per-station angular accuracy
-    fig, ax = plt.subplots(figsize=(10, 8))
+    fig, ax = new_figure("single")
     a_med = [float(np.median(a)) if len(a) else np.nan for a in arr["ang_st"]]
     a_p90 = [float(np.quantile(a, 0.90)) if len(a) else np.nan for a in arr["ang_st"]]
     ax.bar(x, a_med, width=0.55, color=CMS_BLUE, alpha=0.9, label=r"Truth $\mu$ $\Delta\theta$ (median)")
@@ -790,7 +790,7 @@ def plot_single_propagator(
     _save_cms(ax, det_dir / "station_direction.png", com, cms_label)
 
     # 3. 2D (|eta|, pT) median 3D error map
-    fig, ax = plt.subplots(figsize=(10, 8))
+    fig, ax = new_figure("single")
     cmap = plt.get_cmap("viridis").copy()
     cmap.set_bad("white")
     im = ax.pcolormesh(
@@ -806,7 +806,7 @@ def plot_single_propagator(
     _save_cms(ax, det_dir / "err_2d_pt_eta.png", com, cms_label)
 
     # 4. 1D pT quantiles (Median / 90% / 95% / 99%)
-    fig, ax = plt.subplots(figsize=(10, 8))
+    fig, ax = new_figure("single")
     pe = arr["pt_edges_1d"]
     ctrs = np.sqrt(pe[:-1] * pe[1:])
     med_p = [float(np.median(a)) if len(a) >= 10 else np.nan for a in arr["pt_err_mu"]]
@@ -832,7 +832,7 @@ def plot_single_propagator(
     ed = arr.get("event_display")
     if ed is not None:
         # 5a. Transverse x-y view
-        fig, ax = plt.subplots(figsize=(9, 9))
+        fig, ax = new_figure("square")
         theta = np.linspace(0, 2 * np.pi, 360)
         for rad in BARREL_RADII:
             ax.plot(rad * np.cos(theta), rad * np.sin(theta), color="0.80", lw=1.1, ls="--", zorder=1)
@@ -864,7 +864,7 @@ def plot_single_propagator(
         _save_cms(ax, det_dir / "event_xy.png", com, cms_label)
 
         # 5b. Longitudinal z-r view
-        fig, ax = plt.subplots(figsize=(11, 8))
+        fig, ax = new_figure("single")
         for rad in BARREL_RADII:
             ax.plot([-660, 660], [rad, rad], color="0.80", lw=1.1, ls="--", zorder=1)
         for z_abs in ENDCAP_ABS_Z:
@@ -915,7 +915,7 @@ def plot_grid_summary(
     tk_tnr = [records[n].get("topk_2d", {}).get("tnr999_pct", np.nan) for n in names]
 
     # 1. Pareto: CPU ms vs Truth mu error [cm]
-    fig, ax = plt.subplots(figsize=(10, 8))
+    fig, ax = new_figure("single")
     ax.scatter(cpus, meds, s=110, color=CMS_BLUE, zorder=4, label=r"Truth $\mu$ median [cm]")
     ax.scatter(cpus, p95s, s=95, color=CMS_RED, marker="D", zorder=4, label=r"Truth $\mu$ 95% [cm]")
     for n, cx, my in zip(names, cpus, meds):
@@ -931,7 +931,7 @@ def plot_grid_summary(
     # 2. Pareto: CPU ms vs zero-param TopK-2D TNR@99.9%
     valid_tk = [(n, cx, ty) for n, cx, ty in zip(names, cpus, tk_tnr) if np.isfinite(ty)]
     if valid_tk:
-        fig, ax = plt.subplots(figsize=(10, 8))
+        fig, ax = new_figure("single")
         ax.scatter([v[1] for v in valid_tk], [v[2] for v in valid_tk], s=120, color=CMS_GREEN, zorder=4)
         for n, cx, ty in valid_tk:
             ax.annotate(n.replace("prop-resmlp-", ""), (cx, ty), textcoords="offset points", xytext=(6, 5), fontsize=13)
@@ -957,7 +957,7 @@ def plot_grid_summary(
                 val = records[n].get(key)
                 if val is not None:
                     grid[widths.index(w), depths.index(d)] = float(val)
-            fig, ax = plt.subplots(figsize=(9.5, 8))
+            fig, ax = new_figure("single")
             im = ax.imshow(grid, cmap=cmap, aspect="auto")
             ax.set_xticks(range(len(depths)))
             ax.set_xticklabels([str(d) for d in depths])
@@ -987,7 +987,7 @@ def plot_grid_summary(
         ("pos_z", r"Barrel Longitudinal Residual $\Delta z$ [cm]", "overlay_pos_z.png"),
         ("ang_mrad", r"Direction Error $\Delta\theta$ [mrad]", "overlay_ang.png"),
     ):
-        fig, ax = plt.subplots(figsize=(10, 8))
+        fig, ax = new_figure("single")
         ymax = 1e-2
         for idx, n in enumerate(names):
             hp = records[n].get("overlay_hists", {}).get(okey)
@@ -1006,7 +1006,7 @@ def plot_grid_summary(
         _save_cms(ax, out_dir / fname, com, cms_label)
 
     # 5. Station-by-station median comparison across grid models
-    fig, ax = plt.subplots(figsize=(10, 8))
+    fig, ax = new_figure("single")
     x = np.arange(N_SURFACES)
     vals_all = []
     for idx, n in enumerate(names):

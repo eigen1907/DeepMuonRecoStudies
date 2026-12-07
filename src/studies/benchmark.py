@@ -18,6 +18,7 @@ import mplhep as hep
 import numpy as np
 
 from studies.paths import METADATA
+from studies.plot_style import new_figure, save_figure
 
 
 plt.style.use(hep.style.CMS)
@@ -215,11 +216,8 @@ def _save(ax, output: Path, name: str, cms_label: str, right_ax=None, com: float
         else:
             right_ax.set_title(com_txt, loc="right", fontsize=20)
     if sunburst:
-        ax.figure.text(0.98, ax.get_position().y1 + 0.01, com_txt,
-                       ha="right", va="bottom", fontsize=24)
-    filename = output / f"{name}.png"
-    ax.figure.savefig(filename, dpi=150, bbox_inches="tight")
-    plt.close(ax.figure)
+        ax.figure.text(0.975, 0.92, com_txt, ha="right", va="bottom", fontsize=24)
+    filename = save_figure(ax.figure, output / f"{name}.png")
     print(filename)
 
 
@@ -228,7 +226,7 @@ def timing_plot(runs: dict, threshold: float, output: Path, cms_label: str = "Pr
     baseline = np.array([runs["baseline"]["muon_ms"][key] for key in keys])
     if np.any(baseline <= 0):
         raise ValueError("Baseline Muon ID time must be positive for event-paired ratios")
-    _, ax = plt.subplots(figsize=(10, 8))
+    _, ax = new_figure("single")
     ratios = []
     ax.axhline(1, color="0.6", ls="--", lw=1)
     for device, marker in (("cpu", "o"), ("gpu", "s")):
@@ -256,9 +254,13 @@ def distribution_plot(runs: dict, threshold: float, output: Path, cms_label: str
     baseline = times["baseline"]
     maximum = max(values.max() for values in times.values())
     bins = np.linspace(0, maximum * 1.1, 21)
-    fig, axes = plt.subplots(1, len(devices), figsize=(8 if len(devices) == 1 else 14, 7), sharex=True, sharey=True)
-    axes_list = [axes] if len(devices) == 1 else list(axes)
-    fig.subplots_adjust(wspace=0.08)
+    if len(devices) == 1:
+        fig, axes = new_figure("single")
+        axes_list = [axes]
+    else:
+        fig, axes = new_figure("wide", 1, len(devices), sharex=True, sharey=True)
+        axes_list = list(axes)
+        fig.subplots_adjust(wspace=0.08)
     peak = 0
     for device, ax in zip(devices, axes_list):
         run = runs[device + "_filter"]
@@ -328,8 +330,8 @@ def sunburst_plot(runs: dict, threshold: float, output: Path, cms_label: str = "
             values.append(value)
             color = np.array(matplotlib.colors.to_rgb(GROUPS[group][0]))
             colors.append(color + (1 - color) * (0.15 * (index % 3)))
-    fig, ax = plt.subplots(figsize=(13, 9))
-    fig.subplots_adjust(right=0.73, bottom=0.15)
+    fig, ax = new_figure("wide")
+    fig.subplots_adjust(left=0.04, right=0.68, bottom=0.14, top=0.90)
     inner, _ = ax.pie(totals, radius=0.78, colors=[GROUPS[name][0] for name, _ in groups],
                       startangle=90, counterclock=False, wedgeprops=dict(width=0.33, edgecolor="white"))
     outer, _ = ax.pie(values, radius=1.1, colors=colors, startangle=90, counterclock=False,
@@ -451,7 +453,7 @@ def _plot_time_vs_count(
     y_base = np.array([runs["baseline"]["muon_ms"][k] for k in keys], dtype=float)
 
     # 1. Baseline-only Time Usage vs Track Count (matches reference CMS style)
-    _, ax = plt.subplots(figsize=(10, 8))
+    _, ax = new_figure("single")
     xmin, xmax, ymin, ymax = _add_scatter_with_ellipse(
         ax, x_base, y_base,
         dot_color="#648eff", fill_color="#d88ec4", edge_color="#6e145b",
@@ -469,7 +471,7 @@ def _plot_time_vs_count(
     _save(ax, output, f"{prefix}_baseline", cms_label, com=com, is_data=is_data)
 
     # 2. Baseline vs Filtered (MuonIdProducer + ONNX) overlay comparison
-    _, ax = plt.subplots(figsize=(10, 8))
+    _, ax = new_figure("single")
     b_mean = float(np.mean(y_base))
     bounds = [
         _add_scatter_with_ellipse(

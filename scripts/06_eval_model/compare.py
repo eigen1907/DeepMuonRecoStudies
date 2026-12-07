@@ -32,6 +32,7 @@ from studies.config import load_yaml_config
 from studies.eval_model import binomial_rate, calibrate_working_points
 from studies.h5_io import iter_scored_chunks, stage_h5_to_local
 from studies.paths import CONFIGS, STAGE_DIRS, stage_run_dir
+from studies.plot_style import new_figure, save_figure
 
 plt.style.use(hep.style.CMS)
 
@@ -156,9 +157,9 @@ def _evaluate_run(
 
 def _apply_cms_label(ax, cms_label: str, com: float | None) -> None:
     if com is None:
-        hep.cms.label(cms_label, ax=ax, data=False, rlabel="", fontsize=24)
+        hep.cms.label(cms_label, ax=ax, data=False, rlabel="", fontsize=20)
     else:
-        hep.cms.label(cms_label, ax=ax, data=False, com=com, fontsize=24)
+        hep.cms.label(cms_label, ax=ax, data=False, com=com, fontsize=20)
 
 
 def _format_roc_label(label: str, auroc: float) -> str:
@@ -177,7 +178,7 @@ def plot_roc_comparison(
     ymin: float | None = None,
     roc_wps: tuple[float, ...] = (0.99, 0.999),
 ) -> None:
-    fig, ax = plt.subplots(figsize=(10, 9.2))
+    fig, ax = new_figure("square")
 
     # Plot curves + horizontal WP dotted guides + black square WP markers
     r_vals_for_ylim: list[float] = []
@@ -210,23 +211,21 @@ def plot_roc_comparison(
         xlabel="Signal Efficiency",
         ylabel="Background Rejection Rate",
     )
-    ax.tick_params(axis="both", which="major", labelsize=20)
+    ax.tick_params(axis="both", which="major", labelsize=17)
     full_title = f"{legend_title}\n{model_name}" if model_name else legend_title
     leg = ax.legend(
         loc="lower left",
         bbox_to_anchor=(0.02, 0.025),
         frameon=False,
-        fontsize=18,
+        fontsize=15.5,
         title=full_title,
-        title_fontsize=20,
+        title_fontsize=17,
         handlelength=1.8,
     )
     leg._legend_box.align = "left"
     _apply_cms_label(ax, cms_label, com)
 
-    out_file = output / "roc_comparison.png"
-    fig.savefig(out_file, dpi=150, bbox_inches="tight")
-    plt.close(fig)
+    out_file = save_figure(fig, output / "roc_comparison.png")
     print(f"Saved {out_file}")
 
 
@@ -240,7 +239,7 @@ def plot_rejection_vs_pt(
     model_name: str | None = None,
     legend_pos: str = "auto",
 ) -> None:
-    fig, ax = plt.subplots(figsize=(10, 9.2))
+    fig, ax = new_figure("square")
     centers = 0.5 * (PT_EDGES[:-1] + PT_EDGES[1:])
 
     model_handles: list[Line2D] = []
@@ -284,7 +283,7 @@ def plot_rejection_vs_pt(
         xlabel=r"Tracker Track $p_{\mathrm{T}}$ [GeV]",
         ylabel="Background Rejection Rate",
     )
-    ax.tick_params(axis="both", which="major", labelsize=20)
+    ax.tick_params(axis="both", which="major", labelsize=17)
 
     # Choose top vs bottom legend band to guarantee zero overlap with data curves
     use_top = (
@@ -304,9 +303,9 @@ def plot_rejection_vs_pt(
         loc=m_loc,
         bbox_to_anchor=m_anchor,
         frameon=False,
-        fontsize=18,
+        fontsize=15.5,
         title=full_title,
-        title_fontsize=19,
+        title_fontsize=16.5,
         handlelength=2.0,
     )
     leg_models._legend_box.align = "left"
@@ -317,18 +316,16 @@ def plot_rejection_vs_pt(
         loc=w_loc,
         bbox_to_anchor=w_anchor,
         frameon=False,
-        fontsize=18,
+        fontsize=15.5,
         title=r"Working Point, $\varepsilon_{\mathrm{S}}$",
-        title_fontsize=19,
-        handlelength=2.2,
+        title_fontsize=16.5,
+        handlelength=2.1,
     )
     leg_wps._legend_box.align = "center"
 
     _apply_cms_label(ax, cms_label, com)
 
-    out_file = output / "rejection_vs_pt.png"
-    fig.savefig(out_file, dpi=150, bbox_inches="tight")
-    plt.close(fig)
+    out_file = save_figure(fig, output / "rejection_vs_pt.png")
     print(f"Saved {out_file}")
 
 

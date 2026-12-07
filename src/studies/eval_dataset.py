@@ -13,7 +13,7 @@ import matplotlib.pyplot as plt
 import mplhep as hep
 import numpy as np
 
-from studies.plot_style import color_scale
+from studies.plot_style import color_scale, new_figure, save_figure
 
 
 plt.style.use(hep.style.CMS)
@@ -212,7 +212,7 @@ def bins_for(*arrays: np.ndarray) -> tuple[int, float, float]:
 def save_hist(output: Path, items, xlabel: str, title: str, com: float, data: bool,
               bins=None, cms_label: str = "Private Work") -> None:
     bins = bins or bins_for(*(values for values, _, _ in items))
-    fig, ax = plt.subplots(figsize=(10, 8))
+    fig, ax = new_figure("single")
     for values, label, color in items:
         h = hist.Hist(hist.axis.Regular(*bins))
         h.fill(values)
@@ -220,10 +220,8 @@ def save_hist(output: Path, items, xlabel: str, title: str, com: float, data: bo
                label=f"{label}\n<N>: {np.mean(values):.1f}", color=color)
     ax.set(xlim=(bins[1], bins[2]), ylim=(0, None), xlabel=xlabel, ylabel="Normalized")
     ax.legend(title=title)
-    fig.tight_layout()
     hep.cms.label(cms_label, ax=ax, data=data, com=com, fontsize=24)
-    fig.savefig(output, dpi=150, bbox_inches="tight")
-    plt.close(fig)
+    save_figure(fig, output)
     print(output)
 
 
@@ -233,7 +231,7 @@ def save_map(output: Path, counts: np.ndarray, com: float, kind: str,
         return
     density = counts / (counts.sum() * np.diff(PT_EDGES)[0] * np.diff(ETA_EDGES)[0])
     maximum = float(density.max())
-    fig, ax = plt.subplots(figsize=(10, 8))
+    fig, ax = new_figure("single_cbar")
     image = ax.pcolormesh(PT_EDGES, ETA_EDGES, np.ma.masked_equal(density.T, 0),
                           cmap="viridis", vmin=0, vmax=maximum, shading="auto")
     label = {
@@ -242,11 +240,9 @@ def save_map(output: Path, counts: np.ndarray, com: float, kind: str,
         "truth_matched": "Truth-Matched Track",
     }[kind]
     ax.set(xlim=(0, 10), ylim=(-3, 3), xlabel=rf"{label} $p_T$ [GeV]", ylabel=rf"{label} $\eta$")
-    fig.subplots_adjust(left=0.12, right=0.76, bottom=0.12, top=0.88)
     hep.cms.label(cms_label, ax=ax, data=data, com=com, fontsize=24)
     color_scale(ax, image, "Normalized")
-    fig.savefig(output, dpi=150, bbox_inches="tight")
-    plt.close(fig)
+    save_figure(fig, output)
     print(output)
 
 
@@ -476,15 +472,14 @@ def plot_prop_targets(
 
     def _finish(ax, path: Path) -> None:
         hep.cms.label(cms_label, ax=ax, data=data, com=com, fontsize=24)
-        ax.figure.savefig(path, dpi=150, bbox_inches="tight")
-        plt.close(ax.figure)
+        save_figure(ax.figure, path)
 
     x = np.arange(N_SURFACES)
     vb = pv[:, :N_BARREL]
     ve = pv[:, N_BARREL:]
 
     # 1. reach_by_station.png (clean 0..100% ticks + Barrel/Endcap labels + readable Barrel values)
-    fig, ax = plt.subplots(figsize=(10, 8))
+    fig, ax = new_figure("single")
     r_all = 100.0 * pv.mean(axis=0)
     r_mu = 100.0 * pv[y_trk_mu].mean(axis=0) if np.any(y_trk_mu) else np.zeros(N_SURFACES)
     w = 0.27 if has_truth else 0.36
@@ -514,7 +509,7 @@ def plot_prop_targets(
     _finish(ax, out_dir / "reach_by_station.png")
 
     # 2. bending_dphi.png (charge-signed q * dphi = q * (phi_surf - phi_mom) across 3 pT bins)
-    fig, ax = plt.subplots(figsize=(10, 8))
+    fig, ax = new_figure("single")
     bins_p = np.linspace(-1.35, 0.35, 86)
     ymax = 1e-2
     pt_slices = (
@@ -539,7 +534,7 @@ def plot_prop_targets(
 
     # 3a. barrel_z.png (All reachable vs Truth Muons, smooth 3k-event stats)
     if np.any(vb):
-        fig, ax = plt.subplots(figsize=(10, 8))
+        fig, ax = new_figure("single")
         bins_z = np.linspace(-750, 750, 61)
         h_all, _ = np.histogram(z_hit[:, :N_BARREL][vb], bins=bins_z, density=True)
         ymax = float(h_all.max())
@@ -558,7 +553,7 @@ def plot_prop_targets(
 
     # 3b. endcap_r.png (Full 0..700 cm disk span: All reachable PU vs Truth Muons)
     if np.any(ve):
-        fig, ax = plt.subplots(figsize=(10, 8))
+        fig, ax = new_figure("single")
         bins_r = np.linspace(0, 700, 71)
         h_all, _ = np.histogram(r_hit[:, N_BARREL:][ve], bins=bins_r, density=True)
         ymax = float(h_all.max())
@@ -583,7 +578,7 @@ def plot_prop_targets(
     ):
         if not np.any(vmask):
             continue
-        fig, ax = plt.subplots(figsize=(10, 8))
+        fig, ax = new_figure("single")
         ymax = 1e-2
         for arr_u, lbl, col in (
             (d_r[:, sl][vmask], r"$\mathrm{dir}_r$ (radial)", cms_blue),
@@ -603,7 +598,7 @@ def plot_prop_targets(
         _finish(ax, out_dir / fname)
 
     # 5. uncertainty_err.png (Fraction per log-bin so visual area = true probability, zero holes!)
-    fig, ax = plt.subplots(figsize=(10, 8))
+    fig, ax = new_figure("single")
     bins_err = np.logspace(-0.7, 2.2, 59)  # 0.2 .. 158 cm
     ymax = 1e-3
     for vals, lbl, col, ls in (
@@ -631,7 +626,7 @@ def plot_prop_targets(
     if min_d2d_mu and min_d2d_bg:
         d_mu = np.concatenate(min_d2d_mu)
         d_bg = np.concatenate(min_d2d_bg)
-        fig, ax = plt.subplots(figsize=(10, 8))
+        fig, ax = new_figure("single")
         bins_d = np.linspace(0.0, 100.0, 51)
         h_bg, _ = np.histogram(d_bg, bins=bins_d, range=(0.0, 100.0), density=True)
         h_mu, _ = np.histogram(d_mu, bins=bins_d, range=(0.0, 100.0), density=True)

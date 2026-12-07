@@ -21,6 +21,7 @@ import mplhep as hep
 import numpy as np
 
 from studies.paths import STAGE_DIRS, stage_run_dir
+from studies.plot_style import new_figure, save_figure
 
 plt.style.use(hep.style.CMS)
 
@@ -102,7 +103,8 @@ def make_summary_plot(baseline_ms: float | None, rows: list[dict], out_dir: Path
         print("No completed Stage 09 cpu_filter runs found yet.")
         return
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16.5, 6.0))
+    fig, (ax1, ax2) = new_figure("wide", 1, 2)
+    fig.subplots_adjust(left=0.075, right=0.97, bottom=0.13, top=0.86, wspace=0.52)
     colors = plt.cm.tab10(np.linspace(0, 1, max(len(rows), 1)))
 
     # Left: Speed-Accuracy Pareto (CMSSW total ms/evt vs TNR@99.9%)
@@ -116,14 +118,15 @@ def make_summary_plot(baseline_ms: float | None, rows: list[dict], out_dir: Path
             (r["cmssw_total_ms"], r["tnr999_pct"]),
             textcoords="offset points",
             xytext=(7, 5),
-            fontsize=9.5,
+            fontsize=10.5,
         )
     if baseline_ms is not None:
         ax1.axvline(baseline_ms, color="#e53e3e", ls="--", lw=1.6, label=f"CMSSW baseline ({baseline_ms:.0f} ms/evt)")
-        ax1.legend(fontsize=10.5, loc="lower left")
-    ax1.set_xlabel("CMSSW Total CPU Time (muons1stStep + muonIdONNX) [ms / evt]")
-    ax1.set_ylabel("Background Rejection TNR @ TPR=99.9% [%]")
-    ax1.set_title("Speed–Accuracy Pareto Frontier (bubble = ONNX KB)", fontsize=13.5)
+        ax1.legend(fontsize=11.5, loc="lower left")
+    ax1.set_xlabel("CMSSW Total CPU Time [ms / evt]", fontsize=15)
+    ax1.set_ylabel("Background Rejection @ TPR=99.9% [%]", fontsize=15)
+    ax1.set_title("Speed–Accuracy Pareto Frontier (bubble = ONNX KB)", fontsize=14)
+    ax1.tick_params(labelsize=13)
     ax1.grid(True, alpha=0.3)
 
     # Right: Stacked CMSSW CPU breakdown sorted by total ms
@@ -142,19 +145,18 @@ def make_summary_plot(baseline_ms: float | None, rows: list[dict], out_dir: Path
     for yi, m, o in zip(y, mu_vals, ox_vals):
         tot = m + o
         suffix = f" ({baseline_ms / tot:.2f}×)" if (baseline_ms and tot > 0 and o > 0) else ""
-        ax2.text(tot + 18, yi, f"{tot:.0f} ms{suffix}", va="center", fontsize=10)
+        ax2.text(tot + 18, yi, f"{tot:.0f} ms{suffix}", va="center", fontsize=11)
     ax2.set_yticks(y)
-    ax2.set_yticklabels(y_labels, fontsize=10)
+    ax2.set_yticklabels(y_labels, fontsize=11)
     ax2.set_xlim(0, max(m + o for m, o in zip(mu_vals, ox_vals)) * 1.28)
-    ax2.set_xlabel("Real Time per Event [ms / evt]")
-    ax2.set_title("CMSSW CPU Timing Breakdown (100 Phase-2 Events)", fontsize=13.5)
+    ax2.set_xlabel("Real Time per Event [ms / evt]", fontsize=15)
+    ax2.set_title("CMSSW CPU Timing Breakdown", fontsize=14)
+    ax2.tick_params(axis="x", labelsize=13)
     ax2.grid(True, axis="x", alpha=0.3)
-    ax2.legend(fontsize=10.5, loc="lower right")
+    ax2.legend(fontsize=11.5, loc="lower right")
 
-    fig.suptitle(f"DeepMuonReco Model Comparison — {dataset}", fontsize=15, y=1.01)
-    fig.tight_layout()
-    fig.savefig(out_dir / "summary_pareto.png", dpi=150, bbox_inches="tight")
-    plt.close(fig)
+    fig.suptitle(f"DeepMuonReco Model Comparison — {dataset}", fontsize=18, y=0.96)
+    save_figure(fig, out_dir / "summary_pareto.png")
 
     payload = {"dataset": dataset, "baseline_muons1stStep_ms": baseline_ms, "models": rows}
     (out_dir / "summary_table.json").write_text(json.dumps(payload, indent=2) + "\n")

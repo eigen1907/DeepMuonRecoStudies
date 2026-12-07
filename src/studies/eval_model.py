@@ -21,7 +21,7 @@ import numpy as np
 from studies.config import infer_dataset_name, load_config
 from studies.h5_io import h5_num_events, is_csr_h5, iter_scored_chunks, stage_h5_to_local
 from studies.paths import CONFIGS, MODEL_REPO, ROOT, STAGE_DIRS, run_key, stage_run_dir
-from studies.plot_style import color_scale
+from studies.plot_style import color_scale, new_figure, save_figure
 
 
 plt.style.use(hep.style.CMS)
@@ -188,8 +188,7 @@ def ensure_predictions(model: Path, test_h5: Path, need_val: bool = True) -> tup
 def _save(ax, name: str, output: Path, com: float, cms_label: str) -> None:
     output.mkdir(parents=True, exist_ok=True)
     hep.cms.label(cms_label, ax=ax, data=False, com=com, fontsize=24)
-    ax.figure.savefig(output / name, dpi=150, bbox_inches="tight")
-    plt.close(ax.figure)
+    save_figure(ax.figure, output / name)
     print(output / name)
 
 
@@ -205,7 +204,7 @@ def _roc_plots(h, labels, output: Path, com: float, sample: str, cms_label: str)
         for label in labels
     ]
 
-    _, ax = plt.subplots(figsize=(10, 8))
+    _, ax = new_figure("single")
     ax.plot(fpr, tpr, color=PURPLE, lw=2.5, label=f"AUC = {auc:.3f}")
     ax.plot([0, 1], [0, 1], "k:", lw=1)
     ax.set(xlim=(0, 1), ylim=(0, 1), xlabel="Background Acceptance", ylabel="Signal Efficiency")
@@ -213,7 +212,7 @@ def _roc_plots(h, labels, output: Path, com: float, sample: str, cms_label: str)
     ax.grid(alpha=0.15)
     _save(ax, "roc.png", output, com, cms_label)
 
-    _, ax = plt.subplots(figsize=(10, 8))
+    _, ax = new_figure("single")
     ax.plot(tpr, tnr, color=PURPLE, lw=2.5, label=f"AUC = {auc:.3f}")
     for label, efficiency, rejection in points:
         ax.plot(efficiency, rejection, "ko", ms=6, label=label)
@@ -224,7 +223,7 @@ def _roc_plots(h, labels, output: Path, com: float, sample: str, cms_label: str)
     ax.grid(alpha=0.15)
     _save(ax, "roc_zoom.png", output, com, cms_label)
 
-    _, ax = plt.subplots(figsize=(10, 8))
+    _, ax = new_figure("single")
     x = 1 - tpr
     ax.plot(x[x > 0], tnr[x > 0], color=PURPLE, lw=2.5)
     for label, efficiency, rejection in points:
@@ -241,7 +240,7 @@ def _roc_plots(h, labels, output: Path, com: float, sample: str, cms_label: str)
 
 
 def _score_plot(h, output: Path, com: float, sample: str, cms_label: str) -> None:
-    _, ax = plt.subplots(figsize=(10, 8))
+    _, ax = new_figure("single")
     for name, label, color in (("signal", "Signal", "#e43d42"), ("background", "Background", "#55aaff")):
         counts = hist.Hist(hist.axis.Regular(20, 0, 1))
         counts.view()[:] = h["score", name]
@@ -253,7 +252,7 @@ def _score_plot(h, output: Path, com: float, sample: str, cms_label: str) -> Non
 
 
 def _threshold_plot(h, records, output: Path, com: float, sample: str, cms_label: str) -> None:
-    _, ax = plt.subplots(figsize=(10, 8))
+    _, ax = new_figure("single")
     for base, label, color, invert in (
         ("signal", "TrackerMuon efficiency", "#e43d42", False),
         ("background", "Background rejection", "#55aaff", True),
@@ -279,7 +278,7 @@ def _pt_plot(h, base, curves, xmax, ylabel, invert, output: Path, name: str,
     edges = np.linspace(0, xmax, 21)
     centres = (edges[1:] + edges[:-1]) / 2
     den = h["pt", base, "den", xmax]
-    _, ax = plt.subplots(figsize=(10, 8))
+    _, ax = new_figure("single")
     for label, color, marker in curves:
         num = h["pt", base, label, xmax]
         valid, rate, errors = binomial_rate(num, den, invert)
@@ -305,12 +304,11 @@ def _map_plot(h, base, selected, xmax, label, output: Path, name: str,
         rate = 1 - rate
     cmap = plt.get_cmap("plasma" if invert or label == "Fake Rate" else "viridis").copy()
     cmap.set_bad("white")
-    fig, ax = plt.subplots(figsize=(10, 8))
+    fig, ax = new_figure("single_cbar")
     image = ax.pcolormesh(pt_edges, eta_edges, np.ma.masked_invalid(rate.T),
                           cmap=cmap, vmin=0, vmax=1, shading="auto")
     ax.set(xlim=(0, xmax), ylim=(-3, 3), xlabel=r"Tracker Track $p_T$ [GeV]", ylabel=r"Tracker Track $\eta$")
     color_scale(ax, image, label, np.linspace(0, 1, 6))
-    fig.subplots_adjust(left=0.12, right=0.76, bottom=0.12, top=0.88)
     _save(ax, name, output, com, cms_label)
 
 
@@ -323,7 +321,7 @@ def _event_plot(events, labels, output: Path, com: float, sample: str,
     ]
     items += [("Tracker Muons (S)", events["signal"], "#e43d42")]
     xmax = 2500 if phase2 else 600
-    _, ax = plt.subplots(figsize=(10, 8))
+    _, ax = new_figure("single")
     for label, counts, color in items:
         ax.hist(counts, bins=20, range=(0, xmax), histtype="step", density=True,
                 color=color, lw=2, label=rf"{label}; $\langle N\rangle$={counts.mean():.1f}")

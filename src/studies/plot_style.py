@@ -1,9 +1,85 @@
-"""Shared drawing details for the slide plots."""
+"""Shared drawing details and standardized fixed-canvas figure helpers for CMS plots.
+
+Canonical canvas presets (all share height = 1200 px at dpi = 150):
+  - single / single_cbar : (10.0, 8.0) in -> 1500 x 1200 px (5:4)
+  - square               : ( 8.0, 8.0) in -> 1200 x 1200 px (1:1)
+  - wide                 : (14.0, 8.0) in -> 2100 x 1200 px (7:4)
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
 
 import matplotlib.pyplot as plt
 from matplotlib.patches import Rectangle
 from matplotlib.ticker import MaxNLocator
 import numpy as np
+
+FIG_DPI = 150
+FIG_SINGLE = (10.0, 8.0)  # 1500 x 1200 px
+FIG_SQUARE = (8.0, 8.0)   # 1200 x 1200 px
+FIG_WIDE = (14.0, 8.0)    # 2100 x 1200 px
+
+_PRESETS: dict[str, tuple[tuple[float, float], dict[str, float]]] = {
+    "single": (FIG_SINGLE, {"left": 0.14, "right": 0.955, "bottom": 0.135, "top": 0.91}),
+    "single_cbar": (FIG_SINGLE, {"left": 0.13, "right": 0.79, "bottom": 0.135, "top": 0.91}),
+    "square": (FIG_SQUARE, {"left": 0.175, "right": 0.955, "bottom": 0.135, "top": 0.91}),
+    "wide": (FIG_WIDE, {"left": 0.09, "right": 0.97, "bottom": 0.135, "top": 0.91}),
+}
+
+
+def new_figure(kind: str = "single", nrows: int = 1, ncols: int = 1, **subplot_kw):
+    """Create a matplotlib figure with standardized CMS canvas size and clean margins."""
+    if kind not in _PRESETS:
+        raise ValueError(f"Unknown figure preset {kind!r}; expected one of {tuple(_PRESETS)}")
+    figsize, margins = _PRESETS[kind]
+    fig, axes = plt.subplots(nrows, ncols, figsize=figsize, **subplot_kw)
+    fig.subplots_adjust(**margins)
+    return fig, axes
+
+
+def fit_figure_margins(fig, pad_in: float = 0.14) -> None:
+    """Nudge axes positions inward if any artist overflows the fixed canvas (zero clipping, exact px)."""
+    if not fig.axes:
+        return
+    w_in, h_in = fig.get_size_inches()
+    px, py = pad_in / w_in, pad_in / h_in
+    for _ in range(4):
+        fig.canvas.draw()
+        renderer = fig.canvas.get_renderer()
+        tb = fig.get_tightbbox(renderer)
+        if tb is None:
+            return
+        bx0, by0, bx1, by1 = tb.x0 / w_in, tb.y0 / h_in, tb.x1 / w_in, tb.y1 / h_in
+        over_l = max(0.0, px - bx0)
+        over_r = max(0.0, bx1 - (1.0 - px))
+        over_b = max(0.0, py - by0)
+        over_t = max(0.0, by1 - (1.0 - py))
+        if max(over_l, over_r, over_b, over_t) <= 0.002:
+            return
+        src_x0, src_x1 = min(bx0, px), max(bx1, 1.0 - px)
+        src_y0, src_y1 = min(by0, py), max(by1, 1.0 - py)
+        sx = (1.0 - 2.0 * px) / max(src_x1 - src_x0, 1e-3)
+        sy = (1.0 - 2.0 * py) / max(src_y1 - src_y0, 1e-3)
+        for ax in fig.axes:
+            pos = ax.get_position()
+            ax.set_position([
+                px + (pos.x0 - src_x0) * sx,
+                py + (pos.y0 - src_y0) * sy,
+                pos.width * sx,
+                pos.height * sy,
+            ])
+
+
+def save_figure(fig, path: str | Path, *, dpi: int = FIG_DPI, pad_in: float = 0.14, close: bool = True) -> Path:
+    """Save figure at exact fixed pixel dimensions (no bbox_inches='tight' drift, zero label clipping)."""
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    fit_figure_margins(fig, pad_in=pad_in)
+    fig.savefig(out, dpi=dpi)
+    if close:
+        plt.close(fig)
+    return out
 
 
 def color_scale(ax, image, label, ticks=None):

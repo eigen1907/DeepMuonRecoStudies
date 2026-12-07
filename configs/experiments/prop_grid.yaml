@@ -1,9 +1,8 @@
-# Stage 1 Propagator-only Scaling Grid (D_outer_alpha unified cylindrical representation):
+# Stage 1 Propagator-only Scaling Grid (22-dim eta-Fourier {1..16} + Split Barrel/Endcap 2-Head + 10-station loss):
 #   Baseline: 128x4
 #   Grid:     {16, 64, 256} x {2, 4, 8}  (10 independent GPU jobs total)
-# Input:  track_outer_* cylindrical (r, phi, z, p_r, p_phi, p_z, q)
-# Output: 10-station cylindrical    (r, phi, z, d_r, d_phi, d_z, err_r, err_phi, err_z, p_reach)
-# Pure CMS SteppingHelixPropagator supervision (dropout=0.0 on 210M tracks); Stage 2 matcher is decoupled.
+# Input:  track_outer_* cylindrical (r, phi, z, p_r, p_phi, p_z, q) -> 12 scalars + 10 eta-Fourier
+# Heads:  barrel_head (4x8) + endcap_head (6x8); equal 1/10 per-station cylindrical loss.
 
 family: propagator
 description: "D_outer_alpha ResMLP Propagator baseline (128x4) + {16,64,256}x{2,4,8} grid (10 jobs)"

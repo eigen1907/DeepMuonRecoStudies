@@ -87,11 +87,9 @@ def compute_global_strat_table(h5_path: Path, power: float = 0.5) -> np.ndarray:
         step = 2_000_000
         for s in range(0, n_trk, step):
             e = min(s + step, n_trk)
-            px = np.asarray(f["track_px"][s:e], dtype=np.float32)
-            py = np.asarray(f["track_py"][s:e], dtype=np.float32)
-            pz = np.asarray(f["track_pz"][s:e], dtype=np.float32)
-            pt = np.hypot(px, py)
-            abs_eta = np.abs(np.arcsinh(pz / np.maximum(pt, 1e-4)))
+            ocyl = load_track_outer_cyl_np(f, s, e)
+            pt = np.hypot(ocyl[:, 3], ocyl[:, 4])
+            abs_eta = np.abs(np.arcsinh(ocyl[:, 5] / np.maximum(pt, 1e-4)))
             pt_bin = np.digitize(pt, [1.0, 2.0, 4.0, 10.0, 30.0])
             eta_bin = np.digitize(abs_eta, [0.8, 1.2, 1.6, 2.0, 2.4])
             cell = pt_bin * 6 + eta_bin
@@ -137,13 +135,12 @@ def propagator_loss(
     out: dict[str, torch.Tensor],
     tgt: dict[str, torch.Tensor],
     sample_w: torch.Tensor,
-    is_log_prob: bool = False,
     w_reach: float = 2.0,
     w_pos: float = 0.15,
     w_dir: float = 15.0,
     w_err: float = 1.5,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """4-term pure cylindrical physical loss across all 10 surfaces (returns GPU scalar tensors; no CPU sync)."""
+    """4-term pure cylindrical physical loss with equal 1/10 per-station weighting across MB1..ME4."""
     valid = tgt["valid"]
     w_trk = sample_w.unsqueeze(-1)
 
@@ -151,27 +148,32 @@ def propagator_loss(
     loss_reach = (bce * w_trk).mean()
 
     vw = valid * w_trk
-    vw_sum = vw.sum().clamp(min=1.0)
+    vw_s = vw.sum(dim=0)  # [10]
+    has_s = (vw_s > 1e-6).float()
+    n_active = has_s.sum().clamp(min=1.0)
+    vw_s_safe = vw_s.clamp(min=1.0)
+
+    def _station_mean(term: torch.Tensor) -> torch.Tensor:
+        return (((term * vw).sum(dim=0) / vw_s_safe) * has_s).sum() / n_active
 
     err_phi_cm = tgt["r_eff"] * torch.abs(wrap_angle_safe(out["dphi"] - tgt["dphi"]))
     err_rz_cm = torch.abs(out["r"] - tgt["r"]) + torch.abs(out["z"] - tgt["z"])
 
-    loss_pos = (
-        F.smooth_l1_loss(err_phi_cm, torch.zeros_like(err_phi_cm), beta=2.0, reduction="none") * vw
-        + F.smooth_l1_loss(err_rz_cm, torch.zeros_like(err_rz_cm), beta=2.0, reduction="none") * vw
-    ).sum() / vw_sum
+    loss_pos = _station_mean(
+        F.smooth_l1_loss(err_phi_cm, torch.zeros_like(err_phi_cm), beta=2.0, reduction="none")
+        + F.smooth_l1_loss(err_rz_cm, torch.zeros_like(err_rz_cm), beta=2.0, reduction="none")
+    )
 
     cos_dir = (out["d_r"] * tgt["d_r"] + out["d_phi"] * tgt["d_phi"] + out["d_z"] * tgt["d_z"]).clamp(-1.0, 1.0)
-    loss_dir = ((1.0 - cos_dir) * vw).sum() / vw_sum
+    loss_dir = _station_mean(1.0 - cos_dir)
 
-    loss_err = (
-        F.smooth_l1_loss(out["log_err_phi"], tgt["log_err_phi"], beta=0.2, reduction="none") * vw
-        + F.smooth_l1_loss(out["log_err_rz"], tgt["log_err_rz"], beta=0.2, reduction="none") * vw
-    ).sum() / vw_sum
+    loss_err = _station_mean(
+        F.smooth_l1_loss(out["log_err_phi"], tgt["log_err_phi"], beta=0.2, reduction="none")
+        + F.smooth_l1_loss(out["log_err_rz"], tgt["log_err_rz"], beta=0.2, reduction="none")
+    )
 
-    aux_loss = out.get("aux_loss", loss_reach.new_zeros(()))
-    total = w_reach * loss_reach + w_pos * loss_pos + w_dir * loss_dir + w_err * loss_err + aux_loss
-    pos_cm = ((err_phi_cm + err_rz_cm) * vw).sum().detach() / vw_sum.detach()
+    total = w_reach * loss_reach + w_pos * loss_pos + w_dir * loss_dir + w_err * loss_err
+    pos_cm = _station_mean(err_phi_cm + err_rz_cm).detach()
     return total, pos_cm
 
 
@@ -425,9 +427,9 @@ def train_propagator_chunked(
                         )
                         opt.zero_grad(set_to_none=True)
                         with torch.amp.autocast("cuda", enabled=(device.type == "cuda"), dtype=amp_dtype):
-                            out = model(trk)
+                            out = model(trk, include_cartesian=False)
                         out_fp32 = {k: (v.float() if isinstance(v, torch.Tensor) else v) for k, v in out.items()}
-                        loss, pos_cm = propagator_loss(out_fp32, tgt, sw, is_log_prob=model.is_log_prob, **loss_weights)
+                        loss, pos_cm = propagator_loss(out_fp32, tgt, sw, **loss_weights)
                         if use_bf16 or device.type != "cuda":
                             loss.backward()
                             torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
@@ -456,9 +458,9 @@ def train_propagator_chunked(
                 sw = torch.ones(trk.shape[0], device=device)
                 tgt = {k: v.to(device, non_blocking=True) for k, v in v_tgt_cpu.items()}
                 with torch.amp.autocast("cuda", enabled=(device.type == "cuda"), dtype=amp_dtype):
-                    out = model(trk)
+                    out = model(trk, include_cartesian=False)
                 out_fp32 = {k: (v.float() if isinstance(v, torch.Tensor) else v) for k, v in out.items()}
-                vl, vp = propagator_loss(out_fp32, tgt, sw, is_log_prob=model.is_log_prob, **loss_weights)
+                vl, vp = propagator_loss(out_fp32, tgt, sw, **loss_weights)
                 v_loss_t += vl.detach()
                 v_pos_t += vp
         v_steps = max(len(val_batches), 1)

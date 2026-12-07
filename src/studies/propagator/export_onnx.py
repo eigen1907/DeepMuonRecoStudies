@@ -72,7 +72,7 @@ class EndToEndPropagatorONNX(nn.Module):
         )
 
         ocyl7 = cartesian_to_cyl_track(trk7)
-        pout = self.prop(ocyl7)
+        pout = self.prop(ocyl7, include_cartesian=(self.matcher is None))
 
         if self.matcher is None:
             pair = compute_pair_geometry(pout, seg[:, :3], seg[:, 3:6], seg_subdet, trk_mask=trk_mask, seg_mask=seg_mask)

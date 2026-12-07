@@ -39,7 +39,6 @@ class ResMLPPropagator(nn.Module):
     Output: dict of [..., 10] cylindrical + Cartesian tensors.
     """
 
-    is_log_prob = False
     input_repr = "outer_cyl_eta16_split2head"
 
     def __init__(self, hidden_dim: int = 128, num_blocks: int = 4, dropout: float = 0.0):
@@ -58,7 +57,7 @@ class ResMLPPropagator(nn.Module):
             self.barrel_head.bias.view(N_BARREL, OUT_DIM)[:, 3] = 1.0  # dir_r ~ 1
             self.endcap_head.bias.view(N_ENDCAP, OUT_DIM)[:, 5] = 1.0  # dir_z ~ 1
 
-    def forward(self, ocyl7: torch.Tensor) -> dict[str, torch.Tensor]:
+    def forward(self, ocyl7: torch.Tensor, include_cartesian: bool = True) -> dict[str, torch.Tensor]:
         feats, aux = self.frontend(ocyl7)
         h = self.in_proj(feats)
         for blk in self.blocks:
@@ -66,9 +65,7 @@ class ResMLPPropagator(nn.Module):
         h = self.out_norm(h)
         barrel_raw = self.barrel_head(h).view(*ocyl7.shape[:-1], N_BARREL, OUT_DIM)
         endcap_raw = self.endcap_head(h).view(*ocyl7.shape[:-1], N_ENDCAP, OUT_DIM)
-        out = decode_prop_outputs(barrel_raw, endcap_raw, aux)
-        out["aux_loss"] = ocyl7.new_zeros(())
-        return out
+        return decode_prop_outputs(barrel_raw, endcap_raw, aux, include_cartesian=include_cartesian)
 
 
 def build_propagator(arch: str = "resmlp", **kwargs) -> nn.Module:

@@ -354,6 +354,8 @@ def decode_prop_outputs(
     barrel_raw: torch.Tensor,
     endcap_raw: torch.Tensor,
     aux: dict[str, torch.Tensor],
+    *,
+    include_cartesian: bool = True,
 ) -> dict[str, torch.Tensor]:
     """Decode explicit split heads into unified cylindrical state (ONNX opset-17 native).
 
@@ -361,6 +363,7 @@ def decode_prop_outputs(
         barrel_raw [..., 4, 8]: (reach, dphi, z, dir_r, dir_phi, dir_z, log_err_phi, log_err_z)
         endcap_raw [..., 6, 8]: (reach, dphi, r, dir_r, dir_phi, dir_z, log_err_phi, log_err_r)
         aux: dict from OuterCylFrontend (`phi_mom`, `pz_sign`)
+        include_cartesian: compute Cartesian (x, y, dir_x, dir_y, dir_z, err1, err2) aliases (False skips trig in training)
     """
     device, dtype = barrel_raw.device, barrel_raw.dtype
     phi_mom = aux["phi_mom"].unsqueeze(-1)
@@ -407,17 +410,8 @@ def decode_prop_outputs(
     err_r_endcap = torch.exp(endcap_log_err_r)
     err_r = torch.cat([torch.zeros_like(barrel_reach), err_r_endcap], dim=-1)
     err_z = torch.cat([err_z_barrel, torch.zeros_like(endcap_reach)], dim=-1)
-    err_rz = torch.cat([err_z_barrel, err_r_endcap], dim=-1)
 
-    cos_phi = torch.cos(phi)
-    sin_phi = torch.sin(phi)
-    x = r * cos_phi
-    y = r * sin_phi
-    dir_x = d_r * cos_phi - d_phi * sin_phi
-    dir_y = d_r * sin_phi + d_phi * cos_phi
-    dir_z = d_z
-
-    return {
+    out = {
         "reach_raw": reach_raw,
         "p_reach": p_reach,
         "r": r,
@@ -432,15 +426,18 @@ def decode_prop_outputs(
         "err_z": err_z,
         "log_err_phi": log_err_phi,
         "log_err_rz": log_err_rz,
-        # Cartesian / downstream aliases
-        "x": x,
-        "y": y,
-        "dir_x": dir_x,
-        "dir_y": dir_y,
-        "dir_z": dir_z,
-        "err1": err_phi,
-        "err2": err_rz,
     }
+    if include_cartesian:
+        cos_phi = torch.cos(phi)
+        sin_phi = torch.sin(phi)
+        out["x"] = r * cos_phi
+        out["y"] = r * sin_phi
+        out["dir_x"] = d_r * cos_phi - d_phi * sin_phi
+        out["dir_y"] = d_r * sin_phi + d_phi * cos_phi
+        out["dir_z"] = d_z
+        out["err1"] = err_phi
+        out["err2"] = torch.cat([err_z_barrel, err_r_endcap], dim=-1)
+    return out
 
 
 def assign_segment_surface(seg_pos: torch.Tensor, seg_subdet: torch.Tensor) -> torch.Tensor:

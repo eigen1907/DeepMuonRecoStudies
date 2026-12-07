@@ -1,17 +1,17 @@
 # Stage 2 Oracle DeepSets Arbitration Matcher Scaling Grid:
 #   (K, D, h) in {(32, 32, 32), (64, 64, 64), (128, 128, 128)} (3 independent GPU jobs).
 # Uses CMSSW SteppingHelix true track_prop_* directly (Oracle Ceiling + pretrain checkpoints).
-# Architecture: Depth-3 Diet DeepSetsStationMatcher ([h, c_max, c_mean] + 10-station Max+Multi).
+# Architecture: Depth-3 Diet DeepSets Arbitration (MatchMLP -> [h, c_max, c_mean] -> ArbitrateMLP -> Global Max).
 
 family: propagator
-description: "Oracle DeepSets Arbitration Matcher grid: (K,D,h) in {32, 64, 128} on CMSSW true prop"
+description: "Oracle DeepSets Arbitration Matcher (Global Max) grid: (K,D,h) in {32, 64, 128} on CMSSW true prop"
 
 condor:
   flavour: workday
   min_gpu_cc: "7.0"
-  cpus: 6
-  memory: 18GB
-  disk: 200GB
+  cpus: 4
+  memory: 16GB
+  disk: 175GB
 
 matchers:
   - name: arb-mlp-32

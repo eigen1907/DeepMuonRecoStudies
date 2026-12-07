@@ -67,6 +67,7 @@ class MatcherPreset:
     epochs: int = 8
     batch_evs: int = 32
     weight_decay: float = 1e-4
+    use_station_mlp: bool = False
 
 
 DEFAULT_MATCHER_PRESETS: list[MatcherPreset] = [
@@ -760,11 +761,14 @@ def _score_cached_chunk(
     device: torch.device,
     batch_evs: int = 32,
 ) -> np.ndarray:
-    """Predict sigmoid scores for all tracks in an extracted chunk dict."""
+    """Predict sigmoid scores for all tracks in an extracted chunk dict (zero-copy contiguous slicing)."""
     model.eval()
     n_ev = chunk["n_events"]
     out = np.empty(chunk["n_tracks"], dtype=np.float32)
     trk_off = chunk["trk_off"]
+    seg_off = chunk["seg_off"]
+    c_feats, c_trk, c_ok, c_surf = chunk["cand_feats"], chunk["cand_trk"], chunk["cand_ok"], chunk["seg_surf"]
+    c_pr, c_tc = chunk["trk_preach"], chunk["trk_ctx"]
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
     amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
     for s in range(0, n_ev, batch_evs):
@@ -772,9 +776,22 @@ def _score_cached_chunk(
         t0, t1 = int(trk_off[s]), int(trk_off[e])
         if t1 <= t0:
             continue
-        batch = _assemble_event_batch(chunk, range(s, e), model.k_cand, device, need_y=False)
-        assert batch is not None
-        cf_b, ct_b, cok_b, ss_b, pr_b, tc_b, _ = batch
+        s0, s1 = int(seg_off[s]), int(seg_off[e])
+        if s1 > s0:
+            cf_b = c_feats[s0:s1].to(device, dtype=torch.float32, non_blocking=True)
+            ct_b = c_trk[s0:s1].to(device, dtype=torch.long, non_blocking=True)
+            ev_nseg = torch.from_numpy(np.diff(seg_off[s : e + 1])).to(device, non_blocking=True)
+            ev_tbase = torch.from_numpy(trk_off[s:e] - t0).to(device, non_blocking=True)
+            ct_b = ct_b + torch.repeat_interleave(ev_tbase, ev_nseg).unsqueeze(1)
+            cok_b = c_ok[s0:s1].to(device, dtype=torch.bool, non_blocking=True)
+            ss_b = c_surf[s0:s1].to(device, dtype=torch.long, non_blocking=True)
+        else:
+            cf_b = torch.empty((0, model.k_cand, PAIR_FEAT_DIM), device=device, dtype=torch.float32)
+            ct_b = torch.empty((0, model.k_cand), device=device, dtype=torch.long)
+            cok_b = torch.empty((0, model.k_cand), device=device, dtype=torch.bool)
+            ss_b = torch.empty((0,), device=device, dtype=torch.long)
+        pr_b = c_pr[t0:t1].to(device, dtype=torch.float32, non_blocking=True)
+        tc_b = c_tc[t0:t1].to(device, dtype=torch.float32, non_blocking=True)
         with torch.amp.autocast("cuda", enabled=(device.type == "cuda"), dtype=amp_dtype):
             logits = model(cf_b, ct_b, cok_b, ss_b, pr_b, tc_b, True)
         out[t0:t1] = torch.sigmoid(logits.float()).cpu().numpy()
@@ -912,12 +929,14 @@ def train_one_matcher(
         "emb_dim": preset.emb_dim,
         "hidden_dim": preset.hidden_dim,
         "dropout": preset.dropout,
+        "use_station_mlp": preset.use_station_mlp,
     }
+    matcher_type = "deepsets_station" if preset.use_station_mlp else "deepsets_max"
     model = DeepSetsStationMatcher(**model_kwargs).to(device)
     n_params = sum(p.numel() for p in model.parameters())
     print(
-        f"\n=== Stage 2 Matcher: {preset.name} (K={preset.k_cand}, D={preset.emb_dim}, h={preset.hidden_dim}, "
-        f"{n_params:,} params, ep={preset.epochs}, batch_evs={preset.batch_evs}, lr={preset.lr}) ===",
+        f"\n=== Stage 2 Matcher ({matcher_type}): {preset.name} (K={preset.k_cand}, D={preset.emb_dim}, "
+        f"h={preset.hidden_dim}, {n_params:,} params, ep={preset.epochs}, batch_evs={preset.batch_evs}, lr={preset.lr}) ===",
         flush=True,
     )
 
@@ -1059,7 +1078,7 @@ def train_one_matcher(
     train_seconds = round(time.perf_counter() - t0, 1)
     torch.save(
         {
-            "matcher_type": "deepsets_station",
+            "matcher_type": matcher_type,
             "preset": asdict(preset),
             "model_kwargs": model_kwargs,
             "state_dict": best_state,
@@ -1081,7 +1100,7 @@ def train_one_matcher(
     metrics = compute_metrics_val_test(
         va_pred["scores"], va_pred["target"], te_pred["scores"], te_pred["target"], te_pred["matched"]
     )
-    metrics["matcher_type"] = "deepsets_station"
+    metrics["matcher_type"] = matcher_type
     metrics["preset"] = asdict(preset)
     metrics["model_kwargs"] = model_kwargs
     metrics["params"] = n_params
@@ -1246,6 +1265,7 @@ def main() -> int:
                 epochs=int(m.get("epochs", 8)),
                 batch_evs=int(m.get("batch_evs", 32)),
                 weight_decay=float(m.get("weight_decay", 1e-4)),
+                use_station_mlp=bool(m.get("use_station_mlp", False)),
             )
             for m in raw_cfg["matchers"]
         ]
@@ -1262,7 +1282,7 @@ def main() -> int:
                 p.name, p.k_cand, p.emb_dim, p.hidden_dim, p.dropout,
                 p.pos_weight, p.focal_gamma, p.lr,
                 max(1, int(round(p.epochs * args.matcher_epochs_scale))),
-                p.batch_evs, p.weight_decay,
+                p.batch_evs, p.weight_decay, p.use_station_mlp,
             )
             for p in presets
         ]

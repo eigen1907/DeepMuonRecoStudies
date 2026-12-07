@@ -87,7 +87,7 @@ class EndToEndPropagatorONNX(nn.Module):
                 trk_mask=trk_mask,
                 seg_mask=seg_mask,
             )
-            trk_ctx = compute_track_ctx(ocyl7)
+            trk_ctx = compute_track_ctx(ocyl7) if self.matcher.use_station_mlp else None
             logits = self.matcher(cand_feats, cand_trk, cand_ok, seg_surf, pout["p_reach"], trk_ctx, False)
 
         logits = torch.where(trk_mask, logits, torch.zeros_like(logits))
@@ -116,11 +116,14 @@ def export_and_verify(
     eff_m_kwargs: dict = {}
     if matcher_ckpt is not None:
         m_raw = torch.load(matcher_ckpt, map_location="cpu", weights_only=True)
+        sd = m_raw["state_dict"] if isinstance(m_raw, dict) and "state_dict" in m_raw else m_raw
         eff_m_kwargs = dict(m_raw.get("model_kwargs") or {"k_cand": 64, "emb_dim": 64, "hidden_dim": 64})
+        if "use_station_mlp" not in eff_m_kwargs:
+            eff_m_kwargs["use_station_mlp"] = any(k.startswith("station_mlp.") for k in sd)
         if matcher_kwargs:
             eff_m_kwargs.update(matcher_kwargs)
         matcher = DeepSetsStationMatcher(**eff_m_kwargs)
-        matcher.load_state_dict(m_raw["state_dict"] if isinstance(m_raw, dict) and "state_dict" in m_raw else m_raw)
+        matcher.load_state_dict(sd)
         matcher.eval()
 
     wrapper = EndToEndPropagatorONNX(prop, matcher).eval()
@@ -211,7 +214,11 @@ def export_and_verify(
     meta = {
         "arch": arch,
         "track_state": "outer",
-        "matcher": "deepsets_station" if matcher is not None else "topk_2d",
+        "matcher": (
+            ("deepsets_station" if matcher.use_station_mlp else "deepsets_max")
+            if matcher is not None
+            else "topk_2d"
+        ),
         "matcher_kwargs": eff_m_kwargs if matcher is not None else {},
         "onnx_file": str(output_path),
         "sha256": sha256,

@@ -4,8 +4,8 @@ Single source of truth for BOTH PyTorch training/evaluation and ONNX opset-17 ex
 - Matcher 0 (Baseline):  Per-segment 2D distance Top-K (`compute_pair_geometry` + `score_topk_matcher`).
 - Matcher 1 (Canonical): `DeepSetsStationMatcher` — per-segment Top-K cylindrical candidate extraction
   (`build_seg_topk_candidates`) -> 3-layer MatchMLP (`15 -> h -> h -> h -> D`) -> DeepSets pooling
-  (`[h, c_max, c_mean]`) -> 3-layer ArbitrateMLP (`3D -> h -> h -> h -> 1`) -> 10-station scatter-max
-  -> residual Multi-Station MLP (`32 -> 2h -> h -> h/2 -> 1`).
+  (`[h, c_max, c_mean]`) -> 3-layer ArbitrateMLP (`3D -> h -> h -> h -> 1`) -> Global Max (`max_j a_{j,i}`),
+  with optional legacy 10-station scatter-max + `StationMLP` (`use_station_mlp=True`).
 """
 
 from __future__ import annotations
@@ -314,15 +314,18 @@ def build_seg_topk_candidates(
 
 
 class DeepSetsStationMatcher(nn.Module):
-    """Depth-3 Diet DeepSets Arbitration + 10-Station Max+Multi Matcher (ONNX opset-17 native).
+    """Depth-3 Diet DeepSets Arbitration Matcher (ONNX opset-17 native).
 
-    Architecture:
+    Default architecture (`use_station_mlp=False`):
       - MatchMLP:     15 (11 pair feats + 4 station emb) -> h -> h -> h -> D
       - DeepSets:     [h, c_max, c_mean] (3D, masked over valid candidates per segment)
       - ArbitrateMLP: 3D -> h -> h -> h -> 1  (per-pair arbitrated logit a_{j,k})
+      - Global Max:   max_j a_{j,i} across matched segments (or learnable empty_logit when no hits).
+
+    Optional legacy head (`use_station_mlp=True`):
       - Station pool: [N_seg, K] -> [N_trk, 10] per-station max logit & hit flag
       - StationMLP:   32 (10 logits + 10 has_hit + 10 p_reach + 2 trk_ctx) -> 2h -> h -> h/2 -> 1
-                      added as residual over max_s a_{i,s} (or learnable empty_logit when no hits).
+                      added as residual over max_s a_{i,s}.
     """
 
     def __init__(
@@ -331,12 +334,14 @@ class DeepSetsStationMatcher(nn.Module):
         emb_dim: int = 64,
         hidden_dim: int = 64,
         dropout: float = 0.0,
+        use_station_mlp: bool = False,
     ):
         super().__init__()
         self.k_cand = int(k_cand)
         self.emb_dim = int(emb_dim)
         self.hidden_dim = int(hidden_dim)
         self.dropout = float(dropout)
+        self.use_station_mlp = bool(use_station_mlp)
         self.station_emb = nn.Embedding(N_SURFACES, 4)
 
         def _mlp(in_d: int, dims: tuple[int, ...], out_d: int) -> nn.Sequential:
@@ -355,12 +360,30 @@ class DeepSetsStationMatcher(nn.Module):
         self.arb_mlp = _mlp(emb_dim * 3, (hidden_dim, hidden_dim, hidden_dim), 1)
         self.empty_logit = nn.Parameter(torch.tensor(-10.0))
 
-        s1 = hidden_dim * 2
-        s2 = max(16, hidden_dim)
-        s3 = max(16, hidden_dim // 2)
-        self.station_mlp = _mlp(N_SURFACES * 3 + TRK_CTX_DIM, (s1, s2, s3), 1)
-        nn.init.zeros_(self.station_mlp[-1].weight)
-        nn.init.zeros_(self.station_mlp[-1].bias)
+        if self.use_station_mlp:
+            s1 = hidden_dim * 2
+            s2 = max(16, hidden_dim)
+            s3 = max(16, hidden_dim // 2)
+            self.station_mlp: nn.Sequential | None = _mlp(N_SURFACES * 3 + TRK_CTX_DIM, (s1, s2, s3), 1)
+            nn.init.zeros_(self.station_mlp[-1].weight)
+            nn.init.zeros_(self.station_mlp[-1].bias)
+        else:
+            self.station_mlp = None
+
+    def _pool_to_tracks_onnx_safe(
+        self,
+        a_pair: torch.Tensor,
+        cand_trk: torch.Tensor,
+        cand_ok: torch.Tensor,
+        n_trk: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Exact [N_seg, K] -> [N_trk] global scatter-max using only ScatterElements + ReduceMax (ONNX op17)."""
+        n_seg = cand_trk.shape[0]
+        device, dtype = a_pair.device, a_pair.dtype
+        NEG = -20.0
+        a_dense = torch.full((n_seg, n_trk), NEG, device=device, dtype=dtype).scatter(1, cand_trk, a_pair)
+        ok_dense = torch.zeros((n_seg, n_trk), device=device, dtype=torch.bool).scatter(1, cand_trk, cand_ok)
+        return a_dense.max(dim=0).values, ok_dense.any(dim=0)
 
     def _pool_to_stations_onnx_safe(
         self,
@@ -391,18 +414,22 @@ class DeepSetsStationMatcher(nn.Module):
         cand_ok: torch.Tensor,
         seg_surf: torch.Tensor,
         trk_preach: torch.Tensor,
-        trk_ctx: torch.Tensor,
+        trk_ctx: torch.Tensor | None = None,
         use_fast_train_scatter: bool = False,
     ) -> torch.Tensor:
-        n_trk = trk_ctx.shape[0]
+        ref_t = trk_ctx if trk_ctx is not None else trk_preach
+        n_trk = ref_t.shape[0]
         n_seg, k_eff = cand_trk.shape
-        device, dtype = trk_ctx.device, trk_ctx.dtype
+        device, dtype = ref_t.device, ref_t.dtype
         NEG = -20.0
 
         if not torch.jit.is_tracing() and n_seg == 0:
+            if not self.use_station_mlp:
+                return self.empty_logit.to(dtype).expand(n_trk)
+            assert self.station_mlp is not None and trk_ctx is not None
             a_st = torch.full((n_trk, N_SURFACES), -12.0, device=device, dtype=dtype)
             hs_st = torch.zeros((n_trk, N_SURFACES), device=device, dtype=dtype)
-            return self.empty_logit.expand(n_trk) + self.station_mlp(
+            return self.empty_logit.to(dtype).expand(n_trk) + self.station_mlp(
                 torch.cat([a_st, hs_st, trk_preach, trk_ctx], dim=-1)
             ).squeeze(-1)
 
@@ -420,6 +447,19 @@ class DeepSetsStationMatcher(nn.Module):
         a_pair = self.arb_mlp(torch.cat([h, c_max, c_mean], dim=-1)).squeeze(-1)
         a_pair = torch.where(cand_ok, a_pair, torch.full_like(a_pair, NEG))
 
+        if not self.use_station_mlp:
+            if use_fast_train_scatter and not torch.jit.is_tracing():
+                flat_trk = cand_trk.reshape(-1)
+                max_l = torch.full((n_trk,), NEG, device=device, dtype=dtype)
+                max_l.scatter_reduce_(0, flat_trk, a_pair.reshape(-1).to(dtype), reduce="amax", include_self=True)
+                has_cnt = torch.zeros((n_trk,), device=device, dtype=torch.int32)
+                has_cnt.scatter_add_(0, flat_trk, cand_ok.reshape(-1).to(torch.int32))
+                any_hit = has_cnt > 0
+            else:
+                max_l, any_hit = self._pool_to_tracks_onnx_safe(a_pair.to(dtype), cand_trk, cand_ok, n_trk)
+            return torch.where(any_hit, max_l, self.empty_logit.to(dtype).expand(n_trk))
+
+        assert self.station_mlp is not None and trk_ctx is not None
         if use_fast_train_scatter and not torch.jit.is_tracing():
             flat_slot = (cand_trk * N_SURFACES + seg_surf.unsqueeze(1)).reshape(-1)
             a_st_flat = torch.full((n_trk * N_SURFACES,), NEG, device=device, dtype=dtype)
@@ -431,6 +471,6 @@ class DeepSetsStationMatcher(nn.Module):
             a_st, has_st = self._pool_to_stations_onnx_safe(a_pair.to(dtype), cand_trk, cand_ok, seg_surf, n_trk)
 
         any_st = has_st.any(dim=1)
-        base = torch.where(any_st, a_st.max(dim=1).values, self.empty_logit.expand(n_trk))
+        base = torch.where(any_st, a_st.max(dim=1).values, self.empty_logit.to(dtype).expand(n_trk))
         a_feat = torch.where(has_st, a_st.clamp(-12.0, 12.0), torch.full_like(a_st, -12.0))
         return base + self.station_mlp(torch.cat([a_feat, has_st.to(dtype), trk_preach, trk_ctx], dim=-1)).squeeze(-1)

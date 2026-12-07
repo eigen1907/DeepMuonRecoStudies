@@ -26,7 +26,7 @@ def main() -> None:
                         help="CMS plot label (e.g. 'Private Work', 'Simulation Preliminary')")
     parser.add_argument("--prop-only", action="store_true",
                         help="Only draw 03_prop_targets/ plots without re-scanning full counts/kinematics")
-    parser.add_argument("--prop-max-events", type=int, default=300,
+    parser.add_argument("--prop-max-events", type=int, default=3000,
                         help="Max events sampled for 03_prop_targets/ plots")
     args = parser.parse_args()
 

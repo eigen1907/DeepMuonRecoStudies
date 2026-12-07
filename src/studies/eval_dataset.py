@@ -303,9 +303,10 @@ def plot_prop_targets(
     title: str,
     com: float,
     cms_label: str = "Private Work",
-    max_events: int = 300,
+    max_events: int = 3000,
+    max_seg_events: int = 1500,
 ) -> None:
-    """Plot CMSSW SteppingHelix propagator target distributions (10 variables + Oracle seg distance)."""
+    """Plot CMSSW SteppingHelix propagator target distributions aligned with Split 2-Head cylindrical schema."""
     import torch
     from studies.propagator.matchers import compute_pair_geometry
     from studies.propagator.physics import (
@@ -354,8 +355,10 @@ def plot_prop_targets(
         ey = np.asarray(f[f"{p_pref}err_y"][:t_end], dtype=np.float32)
         cxy = np.asarray(f[f"{p_pref}cov_xy"][:t_end], dtype=np.float32)
 
+        n_ev_seg = min(n_ev, max_seg_events) if max_seg_events > 0 else n_ev
+
         def _seg(pref: str, offs: np.ndarray):
-            n = int(offs[n_ev])
+            n = int(offs[n_ev_seg])
             if n == 0:
                 return np.empty((0, 3), np.float32), np.empty((0, 3), np.float32)
             pos = np.stack([f[f"{pref}_pos_x"][:n], f[f"{pref}_pos_y"][:n], f[f"{pref}_pos_z"][:n]], -1).astype(np.float32)
@@ -368,40 +371,70 @@ def plot_prop_targets(
 
     out_dir = output_dir / "03_prop_targets"
     out_dir.mkdir(parents=True, exist_ok=True)
+    for stale in out_dir.glob("*.png"):
+        stale.unlink()
 
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     with torch.no_grad():
-        trk_t = torch.from_numpy(ocyl7)
-        tgt = encode_prop_targets(
-            trk_t,
-            torch.from_numpy(pv),
-            torch.from_numpy(px),
-            torch.from_numpy(py),
-            torch.from_numpy(pz),
-            torch.from_numpy(ppx),
-            torch.from_numpy(ppy),
-            torch.from_numpy(ppz),
-            torch.from_numpy(ex),
-            torch.from_numpy(ey),
-            torch.from_numpy(cxy),
-        )
-        ora = build_oracle_prop_outputs(
-            trk_t,
-            torch.from_numpy(pv),
-            torch.from_numpy(px),
-            torch.from_numpy(py),
-            torch.from_numpy(pz),
-            torch.from_numpy(ppx),
-            torch.from_numpy(ppy),
-            torch.from_numpy(ppz),
-            torch.from_numpy(ex),
-            torch.from_numpy(ey),
-            torch.from_numpy(cxy),
-        )
+        # Chunked target encoding so 3,000+ events (~4.2M tracks) stay fast & low-RAM
+        n_trk = len(ocyl7)
+        dphi = np.empty((n_trk, N_SURFACES), dtype=np.float32)
+        r_hit = np.empty((n_trk, N_SURFACES), dtype=np.float32)
+        z_hit = np.empty((n_trk, N_SURFACES), dtype=np.float32)
+        d_r = np.empty((n_trk, N_SURFACES), dtype=np.float32)
+        d_phi = np.empty((n_trk, N_SURFACES), dtype=np.float32)
+        d_z = np.empty((n_trk, N_SURFACES), dtype=np.float32)
+        err_phi = np.empty((n_trk, N_SURFACES), dtype=np.float32)
+        err_r = np.empty((n_trk, N_SURFACES), dtype=np.float32)
+        err_z = np.empty((n_trk, N_SURFACES), dtype=np.float32)
 
-        # Compute Oracle min_d2d per track on up to 100 events
-        n_ev_seg = min(n_ev, 100)
+        for s in range(0, n_trk, 262144):
+            e = min(s + 262144, n_trk)
+            tgt = encode_prop_targets(
+                torch.from_numpy(ocyl7[s:e]).to(device),
+                torch.from_numpy(pv[s:e]).to(device),
+                torch.from_numpy(px[s:e]).to(device),
+                torch.from_numpy(py[s:e]).to(device),
+                torch.from_numpy(pz[s:e]).to(device),
+                torch.from_numpy(ppx[s:e]).to(device),
+                torch.from_numpy(ppy[s:e]).to(device),
+                torch.from_numpy(ppz[s:e]).to(device),
+                torch.from_numpy(ex[s:e]).to(device),
+                torch.from_numpy(ey[s:e]).to(device),
+                torch.from_numpy(cxy[s:e]).to(device),
+            )
+            dphi[s:e] = tgt["dphi"].cpu().numpy()
+            r_hit[s:e] = tgt["r"].cpu().numpy()
+            z_hit[s:e] = tgt["z"].cpu().numpy()
+            d_r[s:e] = tgt["d_r"].cpu().numpy()
+            d_phi[s:e] = tgt["d_phi"].cpu().numpy()
+            d_z[s:e] = tgt["d_z"].cpu().numpy()
+            err_phi[s:e] = tgt["err_phi"].cpu().numpy()
+            err_r[s:e] = tgt["err_r"].cpu().numpy()
+            err_z[s:e] = tgt["err_z"].cpu().numpy()
+
+        # Oracle track-to-segment min d_2D on n_ev_seg events (GPU-accelerated if available)
+        t_seg_end = int(to[n_ev_seg])
+        ora = build_oracle_prop_outputs(
+            torch.from_numpy(ocyl7[:t_seg_end]).to(device),
+            torch.from_numpy(pv[:t_seg_end]).to(device),
+            torch.from_numpy(px[:t_seg_end]).to(device),
+            torch.from_numpy(py[:t_seg_end]).to(device),
+            torch.from_numpy(pz[:t_seg_end]).to(device),
+            torch.from_numpy(ppx[:t_seg_end]).to(device),
+            torch.from_numpy(ppy[:t_seg_end]).to(device),
+            torch.from_numpy(ppz[:t_seg_end]).to(device),
+            torch.from_numpy(ex[:t_seg_end]).to(device),
+            torch.from_numpy(ey[:t_seg_end]).to(device),
+            torch.from_numpy(cxy[:t_seg_end]).to(device),
+        )
+        dt_p_g, dt_d_g = torch.from_numpy(dt_p).to(device), torch.from_numpy(dt_d).to(device)
+        csc_p_g, csc_d_g = torch.from_numpy(csc_p).to(device), torch.from_numpy(csc_d).to(device)
+        gem_p_g, gem_d_g = torch.from_numpy(gem_p).to(device), torch.from_numpy(gem_d).to(device)
+
         min_d2d_mu: list[np.ndarray] = []
         min_d2d_bg: list[np.ndarray] = []
+        min_d2d_truth: list[np.ndarray] = []
         for ev in range(n_ev_seg):
             ta, tb = int(to[ev]), int(to[ev + 1])
             if tb <= ta:
@@ -411,31 +444,33 @@ def plot_prop_targets(
             ga, gb = int(go[ev]), int(go[ev + 1])
             if (db - da) + (cb - ca) + (gb - ga) == 0:
                 continue
-            pos_e = torch.from_numpy(np.concatenate([dt_p[da:db], csc_p[ca:cb], gem_p[ga:gb]], axis=0))
-            dir_e = torch.from_numpy(np.concatenate([dt_d[da:db], csc_d[ca:cb], gem_d[ga:gb]], axis=0))
-            sub_e = torch.from_numpy(np.concatenate([
-                np.zeros(db - da, np.int64), np.ones(cb - ca, np.int64), np.full(gb - ga, 2, np.int64)
-            ]))
+            pos_e = torch.cat([dt_p_g[da:db], csc_p_g[ca:cb], gem_p_g[ga:gb]], dim=0)
+            dir_e = torch.cat([dt_d_g[da:db], csc_d_g[ca:cb], gem_d_g[ga:gb]], dim=0)
+            sub_e = torch.cat([
+                torch.zeros(db - da, device=device, dtype=torch.long),
+                torch.ones(cb - ca, device=device, dtype=torch.long),
+                torch.full((gb - ga,), 2, device=device, dtype=torch.long),
+            ])
             sub_ora = {k: v[ta:tb] for k, v in ora.items()}
             pair = compute_pair_geometry(sub_ora, pos_e, dir_e, sub_e)
             d2d = torch.where(pair["ok"], pair["d_2d"], torch.full_like(pair["d_2d"], 250.0))
-            md = d2d.min(dim=0).values.numpy()
+            md = d2d.min(dim=0).values.cpu().numpy()
             ev_mu = y_trk_mu[ta:tb]
             if np.any(ev_mu):
                 min_d2d_mu.append(md[ev_mu])
             if np.any(~ev_mu):
                 min_d2d_bg.append(md[~ev_mu])
+            if has_truth:
+                ev_tr = y_truth[ta:tb]
+                if np.any(ev_tr):
+                    min_d2d_truth.append(md[ev_tr])
+        del ora, dt_p_g, dt_d_g, csc_p_g, csc_d_g, gem_p_g, gem_d_g
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
 
     pt = np.hypot(ocyl7[:, 3], ocyl7[:, 4])
-    dphi = tgt["dphi"].numpy()
-    r_hit = tgt["r"].numpy()
-    z_hit = tgt["z"].numpy()
-    d_r = tgt["d_r"].numpy()
-    d_phi = tgt["d_phi"].numpy()
-    d_z = tgt["d_z"].numpy()
-    err_phi = tgt["err_phi"].numpy()
-    err_r = tgt["err_r"].numpy()
-    err_z = tgt["err_z"].numpy()
+    q_sign = np.where(ocyl7[:, 6] >= 0.0, 1.0, -1.0).astype(np.float32)
+    q_dphi = q_sign[:, None] * dphi
 
     cms_blue, cms_red, cms_orange, cms_green, cms_gray = "#5790fc", "#e42536", "#f89c20", "#2f855a", "#9c9ca1"
 
@@ -448,142 +483,176 @@ def plot_prop_targets(
     vb = pv[:, :N_BARREL]
     ve = pv[:, N_BARREL:]
 
-    # 1. reach_by_station.png
+    # 1. reach_by_station.png (clean 0..100% ticks + Barrel/Endcap labels + readable Barrel values)
     fig, ax = plt.subplots(figsize=(10, 8))
     r_all = 100.0 * pv.mean(axis=0)
     r_mu = 100.0 * pv[y_trk_mu].mean(axis=0) if np.any(y_trk_mu) else np.zeros(N_SURFACES)
     w = 0.27 if has_truth else 0.36
-    ax.bar(x - w, r_all, width=w, color=cms_gray, alpha=0.85, label="All tracks")
-    ax.bar(x, r_mu, width=w, color=cms_blue, label="Tracker Muons")
+    b_all = ax.bar(x - w, r_all, width=w, color=cms_gray, alpha=0.85, label="All tracks")
+    b_mu = ax.bar(x, r_mu, width=w, color=cms_blue, label="Tracker Muons")
     if has_truth:
         r_tr = 100.0 * pv[y_truth].mean(axis=0)
-        ax.bar(x + w, r_tr, width=w, color=cms_red, label="Truth Muons")
-    ax.axvline(N_BARREL - 0.5, color="0.4", ls="--", lw=1.2)
+        b_tr = ax.bar(x + w, r_tr, width=w, color=cms_red, label="Truth Muons")
+    else:
+        b_tr = None
+    # Annotate very small Barrel bars so 1-3% values are clearly readable
+    for s in range(N_BARREL):
+        if r_all[s] < 8.0:
+            ax.text(x[s] - w, r_all[s] + 1.2, f"{r_all[s]:.1f}", ha="center", va="bottom", fontsize=10, color="0.35")
+        if r_mu[s] < 8.0:
+            ax.text(x[s], r_mu[s] + 1.2, f"{r_mu[s]:.1f}", ha="center", va="bottom", fontsize=10, color=cms_blue)
+    ax.axvline(N_BARREL - 0.5, color="0.45", ls="--", lw=1.4)
+    ax.text(1.5, 64.0, "Barrel (DT)", ha="center", va="bottom", fontsize=16, color="0.35")
+    ax.text(6.5, 105.0, "Endcap (GEM / CSC)", ha="center", va="bottom", fontsize=16, color="0.35")
     ax.set_xticks(x)
     ax.set_xticklabels(SURFACE_NAMES, rotation=35, ha="right")
-    ax.set_ylim(0, 132)
+    ax.set_yticks([0, 20, 40, 60, 80, 100])
+    ax.set_ylim(0, 128)
     ax.set_ylabel("Reachable Fraction (prop_valid = 1) [%]")
     ax.grid(True, axis="y", alpha=0.15)
-    ax.legend(loc="upper left", frameon=False, fontsize=17, title=title, title_fontsize=18)
+    ax.legend(loc="upper left", frameon=False, fontsize=16, title=title, title_fontsize=17)
     _finish(ax, out_dir / "reach_by_station.png")
 
-    # 2. bending_dphi.png
+    # 2. bending_dphi.png (charge-signed q * dphi = q * (phi_surf - phi_mom) across 3 pT bins)
     fig, ax = plt.subplots(figsize=(10, 8))
-    lo_pt = pv & (pt < 5.0)[:, None]
-    hi_pt = pv & (pt >= 5.0)[:, None]
-    bins_p = np.linspace(-1.8, 1.8, 73)
+    bins_p = np.linspace(-1.35, 0.35, 86)
     ymax = 1e-2
-    for mask_p, lbl, col in ((lo_pt, r"$p_T < 5$ GeV", cms_orange), (hi_pt, r"$p_T \geq 5$ GeV", cms_blue)):
+    pt_slices = (
+        (pv & (pt < 5.0)[:, None], r"$p_T < 5$ GeV", cms_orange),
+        (pv & ((pt >= 5.0) & (pt < 20.0))[:, None], r"$5 \leq p_T < 20$ GeV", cms_blue),
+        (pv & (pt >= 20.0)[:, None], r"$p_T \geq 20$ GeV", cms_green),
+    )
+    for mask_p, lbl, col in pt_slices:
         if np.any(mask_p):
-            h, _ = np.histogram(dphi[mask_p], bins=bins_p, range=(-1.8, 1.8), density=True)
+            h, _ = np.histogram(q_dphi[mask_p], bins=bins_p, range=(-1.35, 0.35), density=True)
             ymax = max(ymax, float(h.max()))
             ax.stairs(h, bins_p, color=col, lw=2.5, label=lbl)
+    ax.axvline(0.0, color="0.5", ls=":", lw=1.2)
     ax.set_yscale("log")
-    ax.set_xlim(-1.8, 1.8)
+    ax.set_xlim(-1.35, 0.35)
     ax.set_ylim(ymax * 1e-4, ymax * 35.0)
-    ax.set_xlabel(r"Magnetic Bending Angle $\Delta\phi = \phi_{\mathrm{surf}} - \phi_0$ [rad]")
+    ax.set_xlabel(r"Charge-Signed Bending $q\cdot\Delta\phi = q(\phi_{\mathrm{surf}} - \phi_{\mathrm{mom}})$ [rad]")
     ax.set_ylabel("Normalized")
     ax.grid(alpha=0.15)
-    ax.legend(loc="upper right", frameon=False, fontsize=17, title=title, title_fontsize=18)
+    ax.legend(loc="upper left", frameon=False, fontsize=16, title=title, title_fontsize=17)
     _finish(ax, out_dir / "bending_dphi.png")
 
-    # 3a. barrel_z.png (separate clean axis!)
+    # 3a. barrel_z.png (All reachable vs Truth Muons, smooth 3k-event stats)
     if np.any(vb):
         fig, ax = plt.subplots(figsize=(10, 8))
         bins_z = np.linspace(-750, 750, 61)
-        h, _ = np.histogram(z_hit[:, :N_BARREL][vb], bins=bins_z, density=True)
-        ax.stairs(h, bins_z, color=cms_blue, lw=2.5, label="Barrel (MB1–MB4)")
-        ax.axvline(-650, color="0.4", ls=":", lw=1.3, label=r"Norm. scale ($\pm 650$ cm)")
-        ax.axvline(650, color="0.4", ls=":", lw=1.3)
+        h_all, _ = np.histogram(z_hit[:, :N_BARREL][vb], bins=bins_z, density=True)
+        ymax = float(h_all.max())
+        ax.stairs(h_all, bins_z, fill=True, color=cms_blue, alpha=0.22, edgecolor=cms_blue, lw=2.2, label="All reachable tracks")
+        if has_truth and np.any(vb[y_truth]):
+            h_tr, _ = np.histogram(z_hit[y_truth, :N_BARREL][vb[y_truth]], bins=bins_z, density=True)
+            ymax = max(ymax, float(h_tr.max()))
+            ax.stairs(h_tr, bins_z, color=cms_red, lw=2.5, label="Truth Muons")
         ax.set_xlim(-750, 750)
-        ax.set_ylim(0, float(h.max()) * 1.45)
-        ax.set_xlabel("Propagated Barrel z [cm]")
+        ax.set_ylim(0, ymax * 1.42)
+        ax.set_xlabel("Propagated Barrel z (MB1–MB4) [cm]")
         ax.set_ylabel("Normalized")
         ax.grid(alpha=0.15)
-        ax.legend(loc="upper center", frameon=False, fontsize=17, title=title, title_fontsize=18)
+        ax.legend(loc="upper right", frameon=False, fontsize=16, title=title, title_fontsize=17)
         _finish(ax, out_dir / "barrel_z.png")
 
-    # 3b. endcap_r.png (separate clean axis!)
+    # 3b. endcap_r.png (Full 0..700 cm disk span: All reachable PU vs Truth Muons)
     if np.any(ve):
         fig, ax = plt.subplots(figsize=(10, 8))
-        bins_r = np.linspace(0, 500, 61)
-        h, _ = np.histogram(r_hit[:, N_BARREL:][ve], bins=bins_r, density=True)
-        ax.stairs(h, bins_r, color=cms_green, lw=2.5, label="Endcap (ME0–ME4)")
-        ax.axvline(400, color="0.4", ls=":", lw=1.3, label="Norm. scale (400 cm)")
-        ax.set_xlim(0, 500)
-        ax.set_ylim(0, float(h.max()) * 1.40)
-        ax.set_xlabel("Propagated Endcap r [cm]")
+        bins_r = np.linspace(0, 700, 71)
+        h_all, _ = np.histogram(r_hit[:, N_BARREL:][ve], bins=bins_r, density=True)
+        ymax = float(h_all.max())
+        ax.stairs(h_all, bins_r, fill=True, color=cms_green, alpha=0.22, edgecolor=cms_green, lw=2.2, label="All reachable tracks")
+        if has_truth and np.any(ve[y_truth]):
+            h_tr, _ = np.histogram(r_hit[y_truth, N_BARREL:][ve[y_truth]], bins=bins_r, density=True)
+            ymax = max(ymax, float(h_tr.max()))
+            ax.stairs(h_tr, bins_r, color=cms_red, lw=2.5, label="Truth Muons")
+        ax.set_xlim(0, 700)
+        ax.set_ylim(0, ymax * 1.40)
+        ax.set_xlabel("Propagated Endcap r (ME0–ME4) [cm]")
         ax.set_ylabel("Normalized")
         ax.grid(alpha=0.15)
-        ax.legend(loc="upper right", frameon=False, fontsize=17, title=title, title_fontsize=18)
+        ax.legend(loc="upper right", frameon=False, fontsize=16, title=title, title_fontsize=17)
         _finish(ax, out_dir / "endcap_r.png")
 
-    # 4. direction_local.png
-    fig, ax = plt.subplots(figsize=(10, 8))
+    # 4a & 4b. Split barrel_direction.png & endcap_direction.png (matches Split 2-Head!)
     bins_u = np.linspace(-1.0, 1.0, 81)
-    ymax = 1e-2
-    if np.any(pv):
+    for region, sl, vmask, fname, xlabel in (
+        ("Barrel (MB1–MB4)", slice(0, N_BARREL), vb, "barrel_direction.png", "Barrel Cylindrical Direction Component"),
+        ("Endcap (ME0–ME4)", slice(N_BARREL, N_SURFACES), ve, "endcap_direction.png", "Endcap Cylindrical Direction Component"),
+    ):
+        if not np.any(vmask):
+            continue
+        fig, ax = plt.subplots(figsize=(10, 8))
+        ymax = 1e-2
         for arr_u, lbl, col in (
-            (d_r[pv], r"$d_r$ (radial)", cms_blue),
-            (d_phi[pv], r"$d_\phi$ (azimuthal)", cms_orange),
-            (d_z[pv], r"$d_z$ (longitudinal)", cms_green),
+            (d_r[:, sl][vmask], r"$\mathrm{dir}_r$ (radial)", cms_blue),
+            (d_phi[:, sl][vmask], r"$\mathrm{dir}_\phi$ (azimuthal)", cms_orange),
+            (d_z[:, sl][vmask], r"$\mathrm{dir}_z$ (longitudinal)", cms_green),
         ):
             h, _ = np.histogram(arr_u, bins=bins_u, density=True)
             ymax = max(ymax, float(h.max()))
             ax.stairs(h, bins_u, color=col, lw=2.5, label=lbl)
-    ax.set_yscale("log")
-    ax.set_xlim(-1.0, 1.0)
-    ax.set_ylim(ymax * 1e-4, ymax * 40.0)
-    ax.set_xlabel("Cylindrical Surface Direction Component")
-    ax.set_ylabel("Normalized")
-    ax.grid(alpha=0.15)
-    ax.legend(loc="upper center", frameon=False, fontsize=17, title=title, title_fontsize=18)
-    _finish(ax, out_dir / "direction_local.png")
+        ax.set_yscale("log")
+        ax.set_xlim(-1.0, 1.0)
+        ax.set_ylim(ymax * 1e-4, ymax * 45.0)
+        ax.set_xlabel(xlabel)
+        ax.set_ylabel("Normalized")
+        ax.grid(alpha=0.15)
+        ax.legend(loc="upper left" if sl.start == 0 else "upper center", frameon=False, fontsize=16, title=f"{title}\n{region}", title_fontsize=16)
+        _finish(ax, out_dir / fname)
 
-    # 5. uncertainty_err.png
+    # 5. uncertainty_err.png (Fraction per log-bin so visual area = true probability, zero holes!)
     fig, ax = plt.subplots(figsize=(10, 8))
-    bins_err = np.logspace(-0.8, 2.2, 61)
-    ymax = 1e-2
+    bins_err = np.logspace(-0.7, 2.2, 59)  # 0.2 .. 158 cm
+    ymax = 1e-3
     for vals, lbl, col, ls in (
-        (err_phi[:, :N_BARREL][vb] if np.any(vb) else np.empty(0), r"Barrel $\mathrm{err}_\phi$ (azimuthal)", cms_blue, "-"),
+        (err_phi[:, :N_BARREL][vb] if np.any(vb) else np.empty(0), r"Barrel $\mathrm{err}_\phi$", cms_blue, "-"),
         (err_z[:, :N_BARREL][vb] if np.any(vb) else np.empty(0), r"Barrel $\mathrm{err}_z$", cms_blue, "--"),
-        (err_phi[:, N_BARREL:][ve] if np.any(ve) else np.empty(0), r"Endcap $\mathrm{err}_\phi$ (azimuthal)", cms_green, "-"),
+        (err_phi[:, N_BARREL:][ve] if np.any(ve) else np.empty(0), r"Endcap $\mathrm{err}_\phi$", cms_green, "-"),
         (err_r[:, N_BARREL:][ve] if np.any(ve) else np.empty(0), r"Endcap $\mathrm{err}_r$", cms_green, "--"),
     ):
         if len(vals):
-            h, _ = np.histogram(vals, bins=bins_err, density=True)
-            ymax = max(ymax, float(h.max()))
-            ax.stairs(h, bins_err, color=col, lw=2.3, ls=ls, label=lbl)
+            h, _ = np.histogram(vals, bins=bins_err)
+            frac = h.astype(np.float64) / max(len(vals), 1)
+            ymax = max(ymax, float(frac.max()))
+            ax.stairs(frac, bins_err, color=col, lw=2.4, ls=ls, label=f"{lbl} (med={np.median(vals):.1f} cm)")
     ax.set_xscale("log")
     ax.set_yscale("log")
     ax.set_xlim(bins_err[0], bins_err[-1])
-    ax.set_ylim(ymax * 1e-5, ymax * 45.0)
+    ax.set_ylim(max(ymax * 1e-4, 1e-5), ymax * 25.0)
     ax.set_xlabel("Propagated Position Uncertainty [cm]")
-    ax.set_ylabel("Normalized")
+    ax.set_ylabel("Fraction per log-bin")
     ax.grid(True, which="both", alpha=0.15)
-    ax.legend(loc="upper right", frameon=False, fontsize=15, title=title, title_fontsize=17)
+    ax.legend(loc="upper left", frameon=False, fontsize=14, title=title, title_fontsize=16)
     _finish(ax, out_dir / "uncertainty_err.png")
 
-    # 8. oracle_seg_distance.png (NO np.clip spike at right boundary!)
+    # 6. oracle_seg_distance.png (500-event smooth curve, Background vs Tracker Muons vs Truth Muons)
     if min_d2d_mu and min_d2d_bg:
         d_mu = np.concatenate(min_d2d_mu)
         d_bg = np.concatenate(min_d2d_bg)
         fig, ax = plt.subplots(figsize=(10, 8))
-        bins_d = np.linspace(0.0, 120.0, 61)
-        h_bg, _ = np.histogram(d_bg, bins=bins_d, range=(0.0, 120.0), density=True)
-        h_mu, _ = np.histogram(d_mu, bins=bins_d, range=(0.0, 120.0), density=True)
+        bins_d = np.linspace(0.0, 100.0, 51)
+        h_bg, _ = np.histogram(d_bg, bins=bins_d, range=(0.0, 100.0), density=True)
+        h_mu, _ = np.histogram(d_mu, bins=bins_d, range=(0.0, 100.0), density=True)
         ymax = max(float(h_bg.max()), float(h_mu.max()), 1e-2)
         ax.stairs(h_bg, bins_d, fill=True, color=cms_gray, alpha=0.28, edgecolor="0.45", lw=1.5,
                   label=f"Background (median = {np.median(d_bg):.1f} cm)")
         ax.stairs(h_mu, bins_d, color=cms_red, lw=2.5,
                   label=f"Tracker Muons (median = {np.median(d_mu):.1f} cm)")
+        if min_d2d_truth:
+            d_tr = np.concatenate(min_d2d_truth)
+            h_tr, _ = np.histogram(d_tr, bins=bins_d, range=(0.0, 100.0), density=True)
+            ymax = max(ymax, float(h_tr.max()))
+            ax.stairs(h_tr, bins_d, color=cms_blue, lw=2.3, ls="--",
+                      label=f"Truth Muons (median = {np.median(d_tr):.1f} cm)")
         ax.set_yscale("log")
-        ax.set_xlim(0.0, 120.0)
-        ax.set_ylim(ymax * 1e-4, ymax * 35.0)
+        ax.set_xlim(0.0, 100.0)
+        ax.set_ylim(ymax * 1e-4, ymax * 40.0)
         ax.set_xlabel(r"Min Track–Segment Distance $\min\, d_{2\mathrm{D}}$ [cm]")
         ax.set_ylabel("Normalized")
         ax.grid(alpha=0.15)
-        ax.legend(loc="upper right", frameon=False, fontsize=16, title=title, title_fontsize=18)
+        ax.legend(loc="upper right", frameon=False, fontsize=15, title=title, title_fontsize=17)
         _finish(ax, out_dir / "oracle_seg_distance.png")
 
-    print(f"Saved CMS-style propagator target plots -> {out_dir}")
+    print(f"Saved CMS-style propagator target plots ({n_ev} evts, {n_ev_seg} seg evts) -> {out_dir}")

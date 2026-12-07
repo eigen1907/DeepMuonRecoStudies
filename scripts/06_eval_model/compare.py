@@ -55,9 +55,9 @@ PT_EDGES = np.linspace(0.0, 100.0, 21, dtype=np.float64)
 def _default_label(run_key: str) -> str:
     ds, model = run_key.split("/", 1) if "/" in run_key else ("phase2-mc", run_key)
     ds_map = {
-        "phase2-mc": "Phase-2 MC",
-        "run3-mc": "Run-3 MC",
-        "run3-data": "Run-3 Data",
+        "phase2-mc": "Phase 2 MC",
+        "run3-mc": "Run 3 MC",
+        "run3-data": "Run 3 Data",
     }
     return f"{ds_map.get(ds, ds)} ({model})"
 

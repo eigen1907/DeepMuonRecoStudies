@@ -1,4 +1,4 @@
-"""All-Station Cylindrical Neural Surrogate Propagator (ResMLPPropagator, D_outer_alpha)."""
+"""All-Station Cylindrical Neural Surrogate Propagator (ResMLPPropagator, 22-dim eta-Fourier + Split 2-Head)."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import torch.nn.functional as F
 
 from studies.propagator.physics import (
     N_BARREL,
-    N_SURFACES,
+    N_ENDCAP,
     OUT_DIM,
     OuterCylFrontend,
     decode_prop_outputs,
@@ -30,14 +30,17 @@ class ResBlock(nn.Module):
 
 
 class ResMLPPropagator(nn.Module):
-    """Parallel 10-surface Pre-LN Residual MLP surrogate (D_outer_alpha cylindrical representation).
+    """Pre-LN Residual MLP surrogate with 22-dim eta-Fourier frontend and explicit Barrel/Endcap heads.
 
     Input:  ocyl7 [..., 7] = (r, phi, z, p_r, p_phi, p_z, q) from track_outer_*
-    Output: dict of [..., 10] tensors: (r, phi, z, d_r, d_phi, d_z, err_r, err_phi, err_z, p_reach) + Cartesian aliases.
+    Heads:
+      - barrel_head [..., 4, 8]: (reach, dphi, z, dir_r, dir_phi, dir_z, log_err_phi, log_err_z)
+      - endcap_head [..., 6, 8]: (reach, dphi, r, dir_r, dir_phi, dir_z, log_err_phi, log_err_r)
+    Output: dict of [..., 10] cylindrical + Cartesian tensors.
     """
 
     is_log_prob = False
-    input_repr = "outer_cyl_alpha"
+    input_repr = "outer_cyl_eta16_split2head"
 
     def __init__(self, hidden_dim: int = 128, num_blocks: int = 4, dropout: float = 0.0):
         super().__init__()
@@ -45,22 +48,25 @@ class ResMLPPropagator(nn.Module):
         self.in_proj = nn.Linear(self.frontend.out_dim, hidden_dim)
         self.blocks = nn.ModuleList([ResBlock(hidden_dim, dropout) for _ in range(num_blocks)])
         self.out_norm = nn.LayerNorm(hidden_dim)
-        self.head = nn.Linear(hidden_dim, N_SURFACES * OUT_DIM)
+        self.barrel_head = nn.Linear(hidden_dim, N_BARREL * OUT_DIM)
+        self.endcap_head = nn.Linear(hidden_dim, N_ENDCAP * OUT_DIM)
 
-        # Initialize primary outward direction component near 1 (d_r for barrel, d_z for endcap)
-        nn.init.zeros_(self.head.bias)
+        # Initialize primary outward direction component near 1 (dir_r for barrel, dir_z for endcap)
+        nn.init.zeros_(self.barrel_head.bias)
+        nn.init.zeros_(self.endcap_head.bias)
         with torch.no_grad():
-            b = self.head.bias.view(N_SURFACES, OUT_DIM)
-            b[:N_BARREL, 3] = 1.0  # d_r ~ 1
-            b[N_BARREL:, 5] = 1.0  # d_z ~ 1
+            self.barrel_head.bias.view(N_BARREL, OUT_DIM)[:, 3] = 1.0  # dir_r ~ 1
+            self.endcap_head.bias.view(N_ENDCAP, OUT_DIM)[:, 5] = 1.0  # dir_z ~ 1
 
     def forward(self, ocyl7: torch.Tensor) -> dict[str, torch.Tensor]:
         feats, aux = self.frontend(ocyl7)
         h = self.in_proj(feats)
         for blk in self.blocks:
             h = blk(h)
-        raw = self.head(self.out_norm(h)).view(*ocyl7.shape[:-1], N_SURFACES, OUT_DIM)
-        out = decode_prop_outputs(raw, aux)
+        h = self.out_norm(h)
+        barrel_raw = self.barrel_head(h).view(*ocyl7.shape[:-1], N_BARREL, OUT_DIM)
+        endcap_raw = self.endcap_head(h).view(*ocyl7.shape[:-1], N_ENDCAP, OUT_DIM)
+        out = decode_prop_outputs(barrel_raw, endcap_raw, aux)
         out["aux_loss"] = ocyl7.new_zeros(())
         return out
 

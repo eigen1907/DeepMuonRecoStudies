@@ -1,10 +1,11 @@
-"""Pure cylindrical (D_outer_alpha) physics transforms, 10-surface geometry, and target encoding/decoding.
+"""Pure cylindrical (D_outer_alpha) physics transforms, 10-surface geometry, and split Barrel/Endcap encoding/decoding.
 
 Unified cylindrical contract across Track -> Propagator -> Segment -> Matcher:
-  - Track input  [N, 7]:       (r, phi, z, p_r, p_phi, p_z, q) from track_outer_* (fallback to inner if unavailable)
-  - Prop output  [N, 10, 10]:  (r, phi, z, d_r, d_phi, d_z, err_r, err_phi, err_z, p_reach)
-      * Barrel (MB1..MB4): r fixed to BARREL_RADII, err_r = 0; predicts z, dphi, (d_r,d_phi,d_z), (err_phi, err_z)
-      * Endcap (ME0..ME4): z fixed to +-ENDCAP_ABS_Z, err_z = 0; predicts r, dphi, (d_r,d_phi,d_z), (err_phi, err_r)
+  - Track input  [N, 7]:          (r, phi, z, p_r, p_phi, p_z, q) from track_outer_* (fallback to inner if unavailable)
+  - Frontend     [N, 22]:         12 physical scalars + 10 eta-only Fourier {1, 2, 4, 8, 16} (no 12*phi, no |eta|, no BN)
+  - Split heads:
+      * barrel_head [N, 4, 8]:    (reach, dphi, z, dir_r, dir_phi, dir_z, log_err_phi, log_err_z); fixed r = BARREL_RADII, err_r = 0
+      * endcap_head [N, 6, 8]:    (reach, dphi, r, dir_r, dir_phi, dir_z, log_err_phi, log_err_r); fixed z = +-ENDCAP_ABS_Z, err_z = 0
       * phi = wrap(phi_outer + atan2_safe(p_phi, p_r) + dphi), where dphi is a single scalar in (-3, 3) rad
       * err_phi is azimuthal arc-length uncertainty r * sigma_phi [cm] (same unit as err_r, err_z)
   - All tensor ops are 100% ONNX opset 17 safe (zero atan2, zero float Mod, zero custom ops).
@@ -34,7 +35,8 @@ ENDCAP_ABS_Z = (538.8, 602.0, 695.2, 828.0, 935.0, 1025.0) # cm
 
 BARREL_Z_SCALE = 650.0
 ENDCAP_R_SCALE = 400.0
-OUT_DIM = 8  # [reach, dphi, coord_free, d_r, d_phi, d_z, log_err_phi, log_err_rz]
+OUT_DIM = 8  # Barrel: [reach, dphi, z, dir_r, dir_phi, dir_z, log_err_phi, log_err_z]
+             # Endcap: [reach, dphi, r, dir_r, dir_phi, dir_z, log_err_phi, log_err_r]
 
 
 def prop_h5_prefix(f: h5py.File) -> tuple[str, str]:
@@ -55,17 +57,6 @@ def atan2_safe(y: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
     r = torch.sqrt(x * x + y * y + 1e-12)
     a = torch.asin((y / r).clamp(-1.0 + 1e-7, 1.0 - 1e-7))
     return torch.where(x >= 0.0, a, torch.where(y >= 0.0, math.pi - a, -math.pi - a))
-
-
-def cos_sin_12phi(cos_phi: torch.Tensor, sin_phi: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Exact (cos(12*phi), sin(12*phi)) via angle doubling/tripling — zero atan2, ONNX opset 17 safe."""
-    c2 = cos_phi * cos_phi - sin_phi * sin_phi
-    s2 = 2.0 * sin_phi * cos_phi
-    c4 = c2 * c2 - s2 * s2
-    s4 = 2.0 * s2 * c2
-    c12 = c4 * (4.0 * c4 * c4 - 3.0)
-    s12 = s4 * (3.0 - 4.0 * s4 * s4)
-    return c12, s12
 
 
 def asinh_safe(x: torch.Tensor) -> torch.Tensor:
@@ -155,83 +146,83 @@ def _cached_const(name: str, values: tuple[float, ...], device: torch.device, dt
 
 
 class OuterCylFrontend(nn.Module):
-    """Pure-PyTorch (ONNX opset 17 safe) cylindrical frontend taking (r, phi, z, p_r, p_phi, p_z, q)."""
+    """Pure-PyTorch (ONNX opset-17 safe) cylindrical frontend taking (r, phi, z, p_r, p_phi, p_z, q).
 
-    def __init__(self, fourier_freqs: tuple[float, ...] = (1.0, 2.0, 4.0, 8.0)):
+    Outputs 22 features (no BatchNorm, no 12*phi, no |eta|):
+      - 12 physical scalars: (r/100, z/250, cos_phi, sin_phi, dir_r, dir_phi, dir_z, eta, kappa, log_pt, log_p, q)
+      - 10 eta-only Fourier: sin/cos(f * pi * eta / 3) for f in (1, 2, 4, 8, 16)
+    """
+
+    def __init__(self, eta_fourier_freqs: tuple[float, ...] = (1.0, 2.0, 4.0, 8.0, 16.0)):
         super().__init__()
-        self.register_buffer("freqs", torch.tensor(fourier_freqs, dtype=torch.float32))
-        self.out_dim = 15 + 6 * len(fourier_freqs)  # 39
+        self.register_buffer("freqs", torch.tensor(eta_fourier_freqs, dtype=torch.float32))
+        self.out_dim = 12 + 2 * len(eta_fourier_freqs)  # 22
 
     def forward(self, ocyl7: torch.Tensor) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Args: ocyl7 [..., 7] = (r, phi, z, p_r, p_phi, p_z, q).
-        Returns: (full_feats [..., 39], aux dict with phi0, phi_mom, pz_sign, pt, eta).
+        Returns: (full_feats [..., 22], aux dict with phi0, phi_mom, pz_sign, pt, p, eta).
         """
-        r0 = ocyl7[..., 0]
-        phi0 = ocyl7[..., 1]
-        z0 = ocyl7[..., 2]
-        pr = ocyl7[..., 3]
-        pphi = ocyl7[..., 4]
-        pz = ocyl7[..., 5]
+        r = ocyl7[..., 0]
+        phi = ocyl7[..., 1]
+        z = ocyl7[..., 2]
+        p_r = ocyl7[..., 3]
+        p_phi = ocyl7[..., 4]
+        p_z = ocyl7[..., 5]
         q = ocyl7[..., 6]
 
-        pt2 = pr * pr + pphi * pphi
+        pt2 = p_r * p_r + p_phi * p_phi
         pt = torch.sqrt(pt2 + 1e-8)
-        p = torch.sqrt(pt2 + pz * pz + 1e-8)
+        p = torch.sqrt(pt2 + p_z * p_z + 1e-8)
 
         kappa = torch.clamp(q / pt, -2.5, 2.5)
         log_pt = torch.log(torch.clamp(pt, min=0.2))
         log_p = torch.log(torch.clamp(p, min=0.5))
-        eta = asinh_safe(pz / pt)
-        abs_eta = torch.abs(eta)
+        eta = asinh_safe(p_z / pt)
 
         # Unit momentum direction in the outer point's cylindrical basis (r_hat, phi_hat, z_hat)
-        ur0 = pr / p
-        uphi0 = pphi / p
-        uz0 = pz / p
+        dir_r = p_r / p
+        dir_phi = p_phi / p
+        dir_z = p_z / p
 
-        c0 = torch.cos(phi0)
-        s0 = torch.sin(phi0)
-        c12, s12 = cos_sin_12phi(c0, s0)
+        cos_phi = torch.cos(phi)
+        sin_phi = torch.sin(phi)
 
-        base = torch.stack(
+        base12 = torch.stack(
             [
-                r0 / 100.0,
-                z0 / 250.0,
+                r / 100.0,
+                z / 250.0,
+                cos_phi,
+                sin_phi,
+                dir_r,
+                dir_phi,
+                dir_z,
+                eta,
                 kappa,
                 log_pt,
                 log_p,
-                eta,
-                abs_eta,
-                ur0,
-                uphi0,
-                uz0,
                 q,
-                c0,
-                s0,
-                c12,
-                s12,
             ],
             dim=-1,
         )
 
-        f_in = torch.stack([eta / 3.0, kappa, log_pt / 3.0], dim=-1)
-        angles = (f_in.unsqueeze(-1) * (self.freqs * math.pi)).reshape(*ocyl7.shape[:-1], -1)
-        fourier = torch.cat([torch.sin(angles), torch.cos(angles)], dim=-1)
+        # High-frequency eta basis resolves CMS solenoid/yoke & wheel/overlap geometry boundaries
+        angles = (eta / 3.0).unsqueeze(-1) * (self.freqs * math.pi)
+        eta_fourier = torch.cat([torch.sin(angles), torch.cos(angles)], dim=-1)
 
-        # Exact momentum azimuthal angle at outer point: phi_mom = wrap(phi0 + atan2(p_phi, p_r))
-        alpha = atan2_safe(pphi, pr)
-        phi_mom = wrap_angle_safe(phi0 + alpha)
-        pz_sign = torch.where(pz >= 0.0, torch.ones_like(pz), -torch.ones_like(pz))
+        # Exact momentum azimuthal angle at outer point: phi_mom = wrap(phi + atan2(p_phi, p_r))
+        alpha = atan2_safe(p_phi, p_r)
+        phi_mom = wrap_angle_safe(phi + alpha)
+        pz_sign = torch.where(p_z >= 0.0, torch.ones_like(p_z), -torch.ones_like(p_z))
 
         aux = {
-            "phi0": phi0,
+            "phi0": phi,
             "phi_mom": phi_mom,
             "pz_sign": pz_sign,
             "pt": pt,
             "p": p,
             "eta": eta,
         }
-        return torch.cat([base, fourier], dim=-1), aux
+        return torch.cat([base12, eta_fourier], dim=-1), aux
 
 
 def encode_prop_targets(
@@ -359,57 +350,79 @@ def build_oracle_prop_outputs(
     }
 
 
-def decode_prop_outputs(raw: torch.Tensor, aux: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-    """Decode model output [..., 10, 8] into unified cylindrical state (r, phi, z, d_r, d_phi, d_z, err_r, err_phi, err_z, p_reach)
-    plus Cartesian convenience fields. 100% pure tensor ops (ONNX opset 17 safe).
-    """
-    device, dtype = raw.device, raw.dtype
-    reach_raw = raw[..., 0]
-    p_reach = torch.sigmoid(reach_raw)
+def decode_prop_outputs(
+    barrel_raw: torch.Tensor,
+    endcap_raw: torch.Tensor,
+    aux: dict[str, torch.Tensor],
+) -> dict[str, torch.Tensor]:
+    """Decode explicit split heads into unified cylindrical state (ONNX opset-17 native).
 
-    # Scalar bending angle dphi in (-3, 3) rad added to outer momentum azimuth phi_mom
-    dphi = 3.0 * torch.tanh(raw[..., 1] / 3.0)
-    phi = wrap_angle_safe(aux["phi_mom"].unsqueeze(-1) + dphi)
+    Args:
+        barrel_raw [..., 4, 8]: (reach, dphi, z, dir_r, dir_phi, dir_z, log_err_phi, log_err_z)
+        endcap_raw [..., 6, 8]: (reach, dphi, r, dir_r, dir_phi, dir_z, log_err_phi, log_err_r)
+        aux: dict from OuterCylFrontend (`phi_mom`, `pz_sign`)
+    """
+    device, dtype = barrel_raw.device, barrel_raw.dtype
+    phi_mom = aux["phi_mom"].unsqueeze(-1)
+    pz_sign = aux["pz_sign"].unsqueeze(-1)
+    lead_ones = (1,) * (barrel_raw.ndim - 2)
+
+    # --- Barrel (MB1..MB4): fixed cylinder radii BARREL_RADII, err_r = 0 ---
+    barrel_reach = barrel_raw[..., 0]
+    barrel_dphi = 3.0 * torch.tanh(barrel_raw[..., 1] / 3.0)
+    barrel_phi = wrap_angle_safe(phi_mom + barrel_dphi)
+    barrel_r = _cached_const("barrel_r", BARREL_RADII, device, dtype).view(*lead_ones, N_BARREL).expand_as(barrel_reach)
+    barrel_z = barrel_raw[..., 2] * BARREL_Z_SCALE
+    barrel_dir = F.normalize(barrel_raw[..., 3:6], dim=-1, eps=1e-6)
+    barrel_log_err_phi = barrel_raw[..., 6].clamp(-2.3, 5.3)
+    barrel_log_err_z = barrel_raw[..., 7].clamp(-2.3, 5.3)
+
+    # --- Endcap (ME0..ME4): fixed disk |z| = ENDCAP_ABS_Z, err_z = 0 ---
+    endcap_reach = endcap_raw[..., 0]
+    endcap_dphi = 3.0 * torch.tanh(endcap_raw[..., 1] / 3.0)
+    endcap_phi = wrap_angle_safe(phi_mom + endcap_dphi)
+    endcap_r = (endcap_raw[..., 2] * ENDCAP_R_SCALE).clamp(10.0, 850.0)
+    endcap_z_abs = _cached_const("endcap_z", ENDCAP_ABS_Z, device, dtype).view(*lead_ones, N_ENDCAP)
+    endcap_z = pz_sign * endcap_z_abs
+    endcap_dir = F.normalize(endcap_raw[..., 3:6], dim=-1, eps=1e-6)
+    endcap_log_err_phi = endcap_raw[..., 6].clamp(-2.3, 5.3)
+    endcap_log_err_r = endcap_raw[..., 7].clamp(-2.3, 5.3)
+
+    # --- Merge into unified 10-surface tensors ---
+    reach_raw = torch.cat([barrel_reach, endcap_reach], dim=-1)
+    p_reach = torch.sigmoid(reach_raw)
+    dphi = torch.cat([barrel_dphi, endcap_dphi], dim=-1)
+    phi = torch.cat([barrel_phi, endcap_phi], dim=-1)
+    r = torch.cat([barrel_r, endcap_r], dim=-1)
+    z = torch.cat([barrel_z, endcap_z], dim=-1)
+
+    d_r = torch.cat([barrel_dir[..., 0], endcap_dir[..., 0]], dim=-1)
+    d_phi = torch.cat([barrel_dir[..., 1], endcap_dir[..., 1]], dim=-1)
+    d_z = torch.cat([barrel_dir[..., 2], endcap_dir[..., 2]], dim=-1)
+
+    log_err_phi = torch.cat([barrel_log_err_phi, endcap_log_err_phi], dim=-1)
+    log_err_rz = torch.cat([barrel_log_err_z, endcap_log_err_r], dim=-1)
+    err_phi = torch.exp(log_err_phi)
+    err_z_barrel = torch.exp(barrel_log_err_z)
+    err_r_endcap = torch.exp(endcap_log_err_r)
+    err_r = torch.cat([torch.zeros_like(barrel_reach), err_r_endcap], dim=-1)
+    err_z = torch.cat([err_z_barrel, torch.zeros_like(endcap_reach)], dim=-1)
+    err_rz = torch.cat([err_z_barrel, err_r_endcap], dim=-1)
+
     cos_phi = torch.cos(phi)
     sin_phi = torch.sin(phi)
-
-    coord_free = raw[..., 2]
-    barrel_r = _cached_const("barrel_r", BARREL_RADII, device, dtype).view(*([1] * (raw.ndim - 2)), N_BARREL)
-    endcap_z_abs = _cached_const("endcap_z", ENDCAP_ABS_Z, device, dtype).view(*([1] * (raw.ndim - 2)), N_ENDCAP)
-
-    r_endcap = (coord_free[..., N_BARREL:] * ENDCAP_R_SCALE).clamp(10.0, 850.0)
-    r_all = torch.cat([barrel_r.expand_as(coord_free[..., :N_BARREL]), r_endcap], dim=-1)
-
-    z_barrel = coord_free[..., :N_BARREL] * BARREL_Z_SCALE
-    z_endcap = aux["pz_sign"].unsqueeze(-1) * endcap_z_abs
-    z_all = torch.cat([z_barrel, z_endcap], dim=-1)
-
-    x_all = r_all * cos_phi
-    y_all = r_all * sin_phi
-
-    # Unit-normalize local cylindrical direction (d_r, d_phi, d_z) and rotate to global (dir_x, dir_y, dir_z)
-    d_local = F.normalize(raw[..., 3:6], dim=-1, eps=1e-6)
-    d_r, d_phi, d_z = d_local[..., 0], d_local[..., 1], d_local[..., 2]
+    x = r * cos_phi
+    y = r * sin_phi
     dir_x = d_r * cos_phi - d_phi * sin_phi
     dir_y = d_r * sin_phi + d_phi * cos_phi
     dir_z = d_z
 
-    log_err_phi = raw[..., 6].clamp(-2.3, 5.3)
-    log_err_rz = raw[..., 7].clamp(-2.3, 5.3)
-    err_phi = torch.exp(log_err_phi)
-    err_rz = torch.exp(log_err_rz)
-
-    zeros_b = torch.zeros_like(err_rz[..., :N_BARREL])
-    zeros_e = torch.zeros_like(err_rz[..., N_BARREL:])
-    err_r = torch.cat([zeros_b, err_rz[..., N_BARREL:]], dim=-1)
-    err_z = torch.cat([err_rz[..., :N_BARREL], zeros_e], dim=-1)
-
     return {
         "reach_raw": reach_raw,
         "p_reach": p_reach,
-        "r": r_all,
+        "r": r,
         "phi": phi,
-        "z": z_all,
+        "z": z,
         "dphi": dphi,
         "d_r": d_r,
         "d_phi": d_phi,
@@ -419,9 +432,9 @@ def decode_prop_outputs(raw: torch.Tensor, aux: dict[str, torch.Tensor]) -> dict
         "err_z": err_z,
         "log_err_phi": log_err_phi,
         "log_err_rz": log_err_rz,
-        # Cartesian / legacy aliases
-        "x": x_all,
-        "y": y_all,
+        # Cartesian / downstream aliases
+        "x": x,
+        "y": y,
         "dir_x": dir_x,
         "dir_y": dir_y,
         "dir_z": dir_z,

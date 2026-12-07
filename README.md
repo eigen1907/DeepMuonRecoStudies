@@ -66,9 +66,9 @@ src/studies/                    재사용 Python 라이브러리 (실행 스크�
 └── propagator/                 Surrogate Propagator + Segment Matcher 코어
     ├── physics.py              10개 CMS 뮤온 표면 기하·인코딩·Oracle 변환
     ├── models.py               ResMLP Propagator
-    ├── matchers.py             Top-K 2D / CompetitionMLP Matcher & 쌍 기하 피처
+    ├── matchers.py             DeepSets Arbitration + 10-Station Max+Multi Matcher (및 Top-K 2D 기준선)
     ├── export_onnx.py          opset-17 ONNX 변환 & ORT CPU 정합성·지연 검증
-    └── pipeline.py             GPU-상주 청크 스트리밍 학습·피처 캐싱·추론 파이프라인
+    └── pipeline.py             GPU-상주 무캐시 청크 스트리밍 학습·추론 파이프라인
 scripts/                        번호순 01~08 단일 진입점
 ├── setup_env.sh                lxplus PyTorch 번들 언팩 및 output/ -> EOS 연결
 ├── 01_sample/                  [1] CMSSW Ntuple 생산 (Slurm & HTCondor 1-pass)
@@ -76,7 +76,7 @@ scripts/                        번호순 01~08 단일 진입점
 ├── 03_eval_dataset/            [3] 데이터셋 물리 분포 검증 (plot.py, run.sh)
 ├── 04_train/                   [4] 모델 학습 (local/, condor/)
 ├── 05_predict/                 [5] val/test 추론 점수 생성 (predict.py, run.sh)
-├── 06_eval_model/              [6] 분류기 평가(plot.py), Propagator 단독·그리드 평가(plot_prop.py), 2-Stage 진단(plot_prop_diag.py), 통합 Pareto(plot_summary.py)
+├── 06_eval_model/              [6] 분류기 평가(plot.py), Propagator 단독·그리드 평가(plot_prop.py), 통합 Pareto(plot_summary.py)
 ├── 07_export_onnx/             [7] ONNX 변환·검증 (export.py — muonly/propagator 자동 분기)
 └── 08_eval_cmssw/              [8] CMSSW base/onnx 점검(check_cmssw.sh) 및 CPU/GPU 벤치마크 (run.sh, condor/submit.py)
 output/ -> EOS                  모든 산출물 (01~08 1:1 매핑, 데이터 2단계 / 모델 3단계)
@@ -110,7 +110,7 @@ bash scripts/03_eval_dataset/run.sh phase2-mc
 # [04] 모델 학습
 bash scripts/04_train/condor/submit.sh --dataset phase2-mc --experiment default                                   # Attention (100ep)
 python3 scripts/04_train/condor/submit_propagator.py --dataset phase2-mc --experiment prop_grid --yes             # Propagator 3×3
-python3 scripts/04_train/condor/submit_propagator.py --dataset phase2-mc --experiment oracle_matcher_grid --yes   # Oracle Matcher 3×3
+python3 scripts/04_train/condor/submit_propagator.py --dataset phase2-mc --experiment oracle_matcher_grid --yes   # Oracle DeepSets Matcher (32/64/128)
 
 # [05] 추론 및 [06] 공식 CMS 평가 플롯 (muonly & propagator 동일 명령)
 bash scripts/05_predict/run.sh --model output/04_model/phase2-mc/<run> --dataset phase2-mc

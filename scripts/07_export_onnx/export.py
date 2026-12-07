@@ -61,7 +61,7 @@ def main():
     parser.add_argument("--model", type=Path, default=RUN,
                         help="Model run directory (muonly or propagator) or checkpoint path")
     parser.add_argument("--matcher", default=None,
-                        help="For propagator runs: matcher name (e.g. h128x4_pw50_g2, topk_2d; default: best in summary.json)")
+                        help="For propagator runs: matcher name (e.g. arb-mlp-64, topk_2d; default: best in summary.json)")
     parser.add_argument("--output", type=Path, default=None,
                         help="Output directory or .onnx file path (default: output/07_onnx/<exp>/<run>/model.onnx)")
     args = parser.parse_args()

@@ -1,22 +1,37 @@
-"""Stage-2 Segment Matchers on top of the All-Station Neural Surrogate Propagator.
+"""Stage-2 Segment Matchers on top of the All-Station Cylindrical Surrogate Propagator.
 
 Single source of truth for BOTH PyTorch training/evaluation and ONNX opset-17 export:
-- All pair geometry & 25 competition features use contiguous [N_seg, N_trk] layout and pure
-  ONNX-safe tensor ops (exact half-chord dphi without atan2, topk+scatter rank, asinh_safe).
-- Matcher 0 (Baseline): Per-segment 2D distance Top-K (zero extra parameters).
-- Matcher 1 (Fast ML):  CompetitionMLPMatcher over 25 competition + multi-station features.
+- Matcher 0 (Baseline):  Per-segment 2D distance Top-K (`compute_pair_geometry` + `score_topk_matcher`).
+- Matcher 1 (Canonical): `DeepSetsStationMatcher` — per-segment Top-K cylindrical candidate extraction
+  (`build_seg_topk_candidates`) -> 3-layer MatchMLP (`15 -> h -> h -> h -> D`) -> DeepSets pooling
+  (`[h, c_max, c_mean]`) -> 3-layer ArbitrateMLP (`3D -> h -> h -> h -> 1`) -> 10-station scatter-max
+  -> residual Multi-Station MLP (`32 -> 2h -> h -> h/2 -> 1`).
 """
 
 from __future__ import annotations
 
 import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from studies.propagator.physics import N_BARREL, asinh_safe, assign_segment_surface
+from studies.propagator.physics import (
+    N_BARREL,
+    N_SURFACES,
+    asinh_safe,
+    assign_segment_surface,
+    atan2_safe,
+    wrap_angle_safe,
+)
+
+PAIR_FEAT_DIM = 11
+TRK_CTX_DIM = 2
 
 
+# ---------------------------------------------------------------------------
+# Baseline Geometry & Zero-Parameter Top-K Matcher (used by plot_prop & eval_dataset)
+# ---------------------------------------------------------------------------
 def compute_pair_geometry(
     prop_out: dict[str, torch.Tensor],
     seg_pos: torch.Tensor,
@@ -25,11 +40,7 @@ def compute_pair_geometry(
     trk_mask: torch.Tensor | None = None,
     seg_mask: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
-    """Compute exact 1-step stagger-projected residuals in contiguous [N_seg, N_trk] layout.
-
-    Pure tensor ops (ONNX opset 17 safe, zero atan2). Valid mask `ok` respects optional
-    track/segment data masks so padded placeholders never compete.
-    """
+    """Compute 1-step stagger-projected residuals in contiguous [N_seg, N_trk] layout (ONNX opset-17 safe)."""
     n_trk = prop_out["x"].shape[0]
     n_seg = seg_pos.shape[0]
     device, dtype = prop_out["x"].device, prop_out["x"].dtype
@@ -48,7 +59,6 @@ def compute_pair_geometry(
     surf = assign_segment_surface(seg_pos, seg_subdet)  # [N_seg]
     is_barrel = (surf < N_BARREL).unsqueeze(1)          # [N_seg, 1]
 
-    # Transposing [N_trk, 10] -> [10, N_trk] makes Gather(axis=0) a contiguous memcpy
     x0 = prop_out["x"].transpose(0, 1)[surf]
     y0 = prop_out["y"].transpose(0, 1)[surf]
     z0 = prop_out["z"].transpose(0, 1)[surf]
@@ -81,7 +91,6 @@ def compute_pair_geometry(
     pz_s = z0 + dz0 * dt
     rt = torch.sqrt(px_s * px_s + py_s * py_s + 1e-6)
 
-    # Exact half-chord azimuthal angle dphi in [0, pi] without atan2 (full fp32 precision near 0)
     utx, uty = px_s / rt, py_s / rt
     usx, usy = sx / rs, sy / rs
     chord = torch.sqrt((utx - usx) ** 2 + (uty - usy) ** 2 + 1e-12)
@@ -172,122 +181,256 @@ def score_topk_matcher(
     return score
 
 
-def extract_competition_features(
-    trk7: torch.Tensor,
+# ---------------------------------------------------------------------------
+# Canonical Stage-2 Matcher: Cylindrical Top-K Candidates + DeepSets Arbitration
+# ---------------------------------------------------------------------------
+def compute_track_ctx(ocyl7: torch.Tensor) -> torch.Tensor:
+    """Build [N_trk, 2] track kinematics context `(log(pT), |eta|)` from cylindrical outer track (ONNX-safe)."""
+    pt = torch.sqrt(ocyl7[:, 3] ** 2 + ocyl7[:, 4] ** 2 + 1e-8)
+    abs_eta = torch.abs(asinh_safe(ocyl7[:, 5] / pt))
+    return torch.stack([torch.log(pt.clamp(min=0.2)), abs_eta], dim=-1)
+
+
+def build_seg_topk_candidates(
     prop_out: dict[str, torch.Tensor],
-    pair: dict[str, torch.Tensor],
-) -> torch.Tensor:
-    """Build 25 ONNX-safe track-level + per-segment competition features for CompetitionMLPMatcher."""
-    n_seg, n_trk = pair["d_2d"].shape
-    device, dtype = trk7.device, trk7.dtype
+    seg_pos: torch.Tensor,
+    seg_dir: torch.Tensor,
+    seg_subdet: torch.Tensor,
+    k_cand: int = 64,
+    trk_mask: torch.Tensor | None = None,
+    seg_mask: torch.Tensor | None = None,
+    pad_to_k: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Extract per-segment Top-K closest candidate tracks and 11 cylindrical pair features.
 
-    pt = torch.sqrt(trk7[:, 0] ** 2 + trk7[:, 1] ** 2 + 1e-8)
-    abs_eta = torch.abs(asinh_safe(trk7[:, 2] / pt))
-    log_pt = torch.log(pt.clamp(min=0.2))
-    max_reach = prop_out["p_reach"].max(dim=-1).values
-
+    Pure ONNX opset-17 tensor ops (zero atan2, zero full-row rank sort, zero magic distance thresholds).
+    Returns:
+        cand_feats: [N_seg, K_eff, 11]  (res_r, res_phi, res_z, d_2d, d_dr, d_dphi, d_dz, err_r, err_phi, err_z, p_reach)
+        cand_trk:   [N_seg, K_eff]      int64 track indices in [0, N_trk)
+        cand_ok:    [N_seg, K_eff]      bool valid candidate mask
+        seg_surf:   [N_seg]             int64 station surface index in [0, 10)
+    """
+    n_trk, n_seg = prop_out["r"].shape[0], seg_pos.shape[0]
+    device, dtype = prop_out["r"].device, prop_out["r"].dtype
     if not torch.jit.is_tracing() and n_seg == 0:
-        out = torch.zeros((n_trk, 25), device=device, dtype=dtype)
-        out[:, 22] = log_pt
-        out[:, 23] = abs_eta
-        out[:, 24] = max_reach
-        return out
+        return (
+            torch.zeros((0, k_cand, PAIR_FEAT_DIM), device=device, dtype=dtype),
+            torch.zeros((0, k_cand), device=device, dtype=torch.long),
+            torch.zeros((0, k_cand), device=device, dtype=torch.bool),
+            torch.zeros((0,), device=device, dtype=torch.long),
+        )
 
-    BIG = 1e4
-    ok = pair["ok"]
-    d2d = torch.where(ok, pair["d_2d"], torch.full_like(pair["d_2d"], BIG))
-    dx = torch.where(ok, pair["d_x"], torch.full_like(pair["d_x"], BIG))
-    dy = torch.where(ok, pair["d_y"], torch.full_like(pair["d_y"], BIG))
-    pull_x = torch.where(ok, torch.minimum(pair["d_x"], pair["pull_x"]), torch.full_like(pair["pull_x"], BIG))
-    pull_2d = torch.where(ok, torch.sqrt(pair["pull_x"] ** 2 + pair["pull_y"] ** 2 + 1e-6), torch.full_like(pair["pull_x"], BIG))
-    ang = torch.where(ok, pair["ang"], torch.full_like(pair["ang"], 1.57))
+    surf = assign_segment_surface(seg_pos, seg_subdet)  # [N_seg]
+    is_b = (surf < N_BARREL).unsqueeze(1)
+    is_mb4 = (surf == 3).unsqueeze(1)
 
-    rank_d2d = _row_ranks(d2d, ok)
-    seg_min_d2d = d2d.min(dim=1, keepdim=True).values
-    seg_min_pull = pull_x.min(dim=1, keepdim=True).values
-    gap_d2d = (d2d - seg_min_d2d).clamp(0.0, 200.0)
-    ratio_d2d = ((d2d + 0.5) / (seg_min_d2d + 0.5)).clamp(1.0, 100.0)
+    sx, sy, sz = seg_pos[:, 0:1], seg_pos[:, 1:2], seg_pos[:, 2:3]
+    rs = torch.sqrt(sx * sx + sy * sy + 1e-6)
+    phis = atan2_safe(sy, sx)
+    cs, ss = sx / rs, sy / rs
+    sd = F.normalize(seg_dir, dim=-1, eps=1e-6)
+    sd_r = sd[:, 0:1] * cs + sd[:, 1:2] * ss
+    sd_phi = -sd[:, 0:1] * ss + sd[:, 1:2] * cs
+    sd_z = sd[:, 2:3]
 
-    sel_score = rank_d2d + 0.01 * d2d.clamp(max=200.0)
-    j_best = sel_score.argmin(dim=0, keepdim=True)  # [1, N_trk]
+    rt0 = prop_out["r"].transpose(0, 1)[surf]
+    phit0 = prop_out["phi"].transpose(0, 1)[surf]
+    zt0 = prop_out["z"].transpose(0, 1)[surf]
+    dr0 = prop_out["d_r"].transpose(0, 1)[surf]
+    dphi0 = prop_out["d_phi"].transpose(0, 1)[surf]
+    dz0 = prop_out["d_z"].transpose(0, 1)[surf]
+    er = prop_out["err_r"].transpose(0, 1)[surf]
+    ephi = prop_out["err_phi"].transpose(0, 1)[surf]
+    ez = prop_out["err_z"].transpose(0, 1)[surf]
+    pr = prop_out["p_reach"].transpose(0, 1)[surf]
 
-    def pick(t: torch.Tensor) -> torch.Tensor:
-        return torch.gather(t, 0, j_best).squeeze(0)
+    dr_s = torch.where(dr0.abs() > 0.05, dr0, torch.where(dr0 >= 0, torch.full_like(dr0, 0.05), torch.full_like(dr0, -0.05)))
+    dz_s = torch.where(dz0.abs() > 0.05, dz0, torch.where(dz0 >= 0, torch.full_like(dz0, 0.05), torch.full_like(dz0, -0.05)))
+    dt = torch.where(is_b, ((rs - rt0) / dr_s).clamp(-50.0, 50.0), ((sz - zt0) / dz_s).clamp(-50.0, 50.0))
 
-    best_rank = pick(rank_d2d)
-    br_d2d = pick(d2d).clamp(max=200.0)
-    br_dx = pick(dx).clamp(max=200.0)
-    br_dy = pick(dy).clamp(max=200.0)
-    br_pull_x = pick(pull_x).clamp(max=50.0)
-    br_pull_2d = pick(pull_2d).clamp(max=50.0)
-    br_ang = pick(ang)
-    br_reach = pick(pair["p_reach"])
-    br_gap = pick(gap_d2d)
-    br_ratio = pick(ratio_d2d)
-    br_seg_min = torch.gather(seg_min_d2d.expand(n_seg, n_trk), 0, j_best).squeeze(0).clamp(max=200.0)
-    br_surf = torch.gather(pair["surf"].unsqueeze(1).expand(n_seg, n_trk).float(), 0, j_best).squeeze(0) / 9.0
-    br_inch = pick(pair["in_ch"].float())
+    rt = (rt0 + dr0 * dt).clamp(min=10.0)
+    phit = wrap_angle_safe(phit0 + (dphi0 / rt0.clamp(min=30.0)) * dt)
+    zt = zt0 + dz0 * dt
 
-    comp_15_seg = ((d2d < 15.0) & ok).float().sum(dim=1, keepdim=True).expand(n_seg, n_trk)
-    comp_15 = torch.gather(comp_15_seg, 0, j_best).squeeze(0)
+    dphi_raw = wrap_angle_safe(phit - phis)
+    r_ref = torch.where(is_b, rs, torch.minimum(rs, rt))
+    res_phi = r_ref * torch.abs(dphi_raw)
+    res_r = torch.where(is_b, torch.zeros_like(rt), torch.abs(rt - rs))
+    res_z = torch.where(is_b & (~is_mb4), torch.abs(zt - sz), torch.zeros_like(zt))
+    d_2d = torch.sqrt(res_phi ** 2 + res_r ** 2 + res_z ** 2 + 1e-6)
 
-    min_d2d = d2d.min(dim=0).values.clamp(max=200.0)
-    min_pull_x = pull_x.min(dim=0).values.clamp(max=50.0)
-    min_gap_pull = (pull_x - seg_min_pull).clamp(0.0, 50.0).min(dim=0).values
+    same_hemi = is_b | ((zt0 * sz) > 0.0)
+    ok = same_hemi & (pr > 0.005)
+    if seg_mask is not None:
+        ok = ok & seg_mask.unsqueeze(1)
+    if trk_mask is not None:
+        ok = ok & trk_mask.unsqueeze(0)
 
-    n_seg_d5 = ((d2d < 5.0) & ok).float().sum(dim=0)
-    n_seg_d15 = ((d2d < 15.0) & ok).float().sum(dim=0)
-    n_seg_r3 = ((rank_d2d <= 3.0) & ok).float().sum(dim=0)
-    n_seg_p3 = ((pull_x < 3.0) & ok).float().sum(dim=0)
-    soft_hits = torch.where(ok, torch.exp(-d2d / 8.0), torch.zeros_like(d2d)).sum(dim=0)
+    d_masked = torch.where(ok, d_2d, torch.full_like(d_2d, 1e4))
 
-    return torch.stack(
+    if torch.jit.is_tracing():
+        k_t = torch.clamp(torch.tensor(k_cand, device=device, dtype=torch.long), max=d_masked.shape[1])
+        _, cand_trk = torch.topk(d_masked, k=k_t, dim=1, largest=False, sorted=True)
+    else:
+        k_eff = min(k_cand, n_trk)
+        _, cand_trk = torch.topk(d_masked, k=k_eff, dim=1, largest=False, sorted=True)
+
+    def g(t: torch.Tensor) -> torch.Tensor:
+        return torch.gather(t, 1, cand_trk)
+
+    c_ok = g(ok)
+    c_r = g(res_r).clamp(max=200.0)
+    c_phi = g(res_phi).clamp(max=200.0)
+    c_z = g(res_z).clamp(max=200.0)
+    c_d2 = g(d_2d).clamp(max=200.0)
+
+    c_dphi_raw = g(dphi_raw)
+    cd, sd_ang = torch.cos(c_dphi_raw), torch.sin(c_dphi_raw)
+    g_dr0, g_dp0, g_dz0 = g(dr0), g(dphi0), g(dz0)
+    tr_in_seg = g_dr0 * cd - g_dp0 * sd_ang
+    tp_in_seg = g_dr0 * sd_ang + g_dp0 * cd
+    dot_dir = tr_in_seg * sd_r + tp_in_seg * sd_phi + g_dz0 * sd_z
+    sgn = torch.where(dot_dir >= 0.0, torch.ones_like(dot_dir), -torch.ones_like(dot_dir))
+    c_ddr = torch.abs(tr_in_seg - sgn * sd_r)
+    c_ddp = torch.abs(tp_in_seg - sgn * sd_phi)
+    c_ddz = torch.abs(g_dz0 - sgn * sd_z)
+
+    feats = torch.stack(
         [
-            torch.log1p(best_rank),
-            torch.log1p(br_d2d),
-            torch.log1p(br_dx),
-            torch.log1p(br_dy),
-            torch.log1p(br_pull_x),
-            torch.log1p(br_pull_2d),
-            br_ang,
-            br_reach,
-            torch.log1p(br_gap),
-            torch.log(br_ratio),
-            torch.log1p(br_seg_min),
-            br_surf,
-            torch.log1p(comp_15),
-            torch.log1p(min_d2d),
-            torch.log1p(min_pull_x),
-            torch.log1p(min_gap_pull),
-            torch.log1p(n_seg_d5),
-            torch.log1p(n_seg_d15),
-            torch.log1p(n_seg_r3),
-            torch.log1p(n_seg_p3),
-            torch.log1p(soft_hits),
-            br_inch,
-            log_pt,
-            abs_eta,
-            max_reach,
+            torch.log1p(c_r), torch.log1p(c_phi), torch.log1p(c_z), torch.log1p(c_d2),
+            c_ddr, c_ddp, c_ddz,
+            torch.log1p(g(er)), torch.log1p(g(ephi)), torch.log1p(g(ez)), g(pr),
         ],
         dim=-1,
     )
+    feats = torch.where(c_ok.unsqueeze(-1), feats, torch.zeros_like(feats))
+
+    if pad_to_k and not torch.jit.is_tracing() and cand_trk.shape[1] < k_cand:
+        pad = k_cand - cand_trk.shape[1]
+        feats = F.pad(feats, (0, 0, 0, pad))
+        cand_trk = F.pad(cand_trk, (0, pad))
+        c_ok = F.pad(c_ok, (0, pad), value=False)
+    return feats, cand_trk, c_ok, surf
 
 
-class CompetitionMLPMatcher(nn.Module):
-    """Matcher 1 (Fast ML): Lightweight MLP over 25 competition + multi-station features."""
+class DeepSetsStationMatcher(nn.Module):
+    """Depth-3 Diet DeepSets Arbitration + 10-Station Max+Multi Matcher (ONNX opset-17 native).
 
-    def __init__(self, in_dim: int = 25, hidden_dim: int = 128, num_layers: int = 4, dropout: float = 0.0):
+    Architecture:
+      - MatchMLP:     15 (11 pair feats + 4 station emb) -> h -> h -> h -> D
+      - DeepSets:     [h, c_max, c_mean] (3D, masked over valid candidates per segment)
+      - ArbitrateMLP: 3D -> h -> h -> h -> 1  (per-pair arbitrated logit a_{j,k})
+      - Station pool: [N_seg, K] -> [N_trk, 10] per-station max logit & hit flag
+      - StationMLP:   32 (10 logits + 10 has_hit + 10 p_reach + 2 trk_ctx) -> 2h -> h -> h/2 -> 1
+                      added as residual over max_s a_{i,s} (or learnable empty_logit when no hits).
+    """
+
+    def __init__(
+        self,
+        k_cand: int = 64,
+        emb_dim: int = 64,
+        hidden_dim: int = 64,
+        dropout: float = 0.0,
+    ):
         super().__init__()
-        layers: list[nn.Module] = [nn.LayerNorm(in_dim)]
-        d_prev = in_dim
-        for _ in range(num_layers):
-            layers.append(nn.Linear(d_prev, hidden_dim))
-            layers.append(nn.SiLU())
-            if dropout > 0.0:
-                layers.append(nn.Dropout(dropout))
-            d_prev = hidden_dim
-        layers.append(nn.Linear(d_prev, 1))
-        self.net = nn.Sequential(*layers)
+        self.k_cand = int(k_cand)
+        self.emb_dim = int(emb_dim)
+        self.hidden_dim = int(hidden_dim)
+        self.dropout = float(dropout)
+        self.station_emb = nn.Embedding(N_SURFACES, 4)
 
-    def forward(self, feats: torch.Tensor) -> torch.Tensor:
-        return self.net(feats).squeeze(-1)
+        def _mlp(in_d: int, dims: tuple[int, ...], out_d: int) -> nn.Sequential:
+            layers: list[nn.Module] = [nn.LayerNorm(in_d)]
+            prev = in_d
+            for d in dims:
+                layers.append(nn.Linear(prev, d))
+                layers.append(nn.SiLU())
+                if dropout > 0.0:
+                    layers.append(nn.Dropout(dropout))
+                prev = d
+            layers.append(nn.Linear(prev, out_d))
+            return nn.Sequential(*layers)
+
+        self.match_mlp = _mlp(PAIR_FEAT_DIM + 4, (hidden_dim, hidden_dim, hidden_dim), emb_dim)
+        self.arb_mlp = _mlp(emb_dim * 3, (hidden_dim, hidden_dim, hidden_dim), 1)
+        self.empty_logit = nn.Parameter(torch.tensor(-10.0))
+
+        s1 = hidden_dim * 2
+        s2 = max(16, hidden_dim)
+        s3 = max(16, hidden_dim // 2)
+        self.station_mlp = _mlp(N_SURFACES * 3 + TRK_CTX_DIM, (s1, s2, s3), 1)
+        nn.init.zeros_(self.station_mlp[-1].weight)
+        nn.init.zeros_(self.station_mlp[-1].bias)
+
+    def _pool_to_stations_onnx_safe(
+        self,
+        a_pair: torch.Tensor,
+        cand_trk: torch.Tensor,
+        cand_ok: torch.Tensor,
+        seg_surf: torch.Tensor,
+        n_trk: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Exact [N_seg, K] -> [N_trk, 10] scatter-max using only ScatterElements + ReduceMax (ONNX op17)."""
+        n_seg = cand_trk.shape[0]
+        device, dtype = a_pair.device, a_pair.dtype
+        NEG = -20.0
+        a_dense = torch.full((n_seg, n_trk), NEG, device=device, dtype=dtype).scatter(1, cand_trk, a_pair)
+        ok_dense = torch.zeros((n_seg, n_trk), device=device, dtype=torch.bool).scatter(1, cand_trk, cand_ok)
+        a_cols: list[torch.Tensor] = []
+        ok_cols: list[torch.Tensor] = []
+        for s in range(N_SURFACES):
+            m_s = (seg_surf == s).unsqueeze(1)
+            a_cols.append(torch.where(m_s, a_dense, torch.full_like(a_dense, NEG)).max(dim=0).values)
+            ok_cols.append((m_s & ok_dense).any(dim=0))
+        return torch.stack(a_cols, dim=1), torch.stack(ok_cols, dim=1)
+
+    def forward(
+        self,
+        cand_feats: torch.Tensor,
+        cand_trk: torch.Tensor,
+        cand_ok: torch.Tensor,
+        seg_surf: torch.Tensor,
+        trk_preach: torch.Tensor,
+        trk_ctx: torch.Tensor,
+        use_fast_train_scatter: bool = False,
+    ) -> torch.Tensor:
+        n_trk = trk_ctx.shape[0]
+        n_seg, k_eff = cand_trk.shape
+        device, dtype = trk_ctx.device, trk_ctx.dtype
+        NEG = -20.0
+
+        if not torch.jit.is_tracing() and n_seg == 0:
+            a_st = torch.full((n_trk, N_SURFACES), -12.0, device=device, dtype=dtype)
+            hs_st = torch.zeros((n_trk, N_SURFACES), device=device, dtype=dtype)
+            return self.empty_logit.expand(n_trk) + self.station_mlp(
+                torch.cat([a_st, hs_st, trk_preach, trk_ctx], dim=-1)
+            ).squeeze(-1)
+
+        s_emb = self.station_emb(seg_surf).unsqueeze(1).expand(-1, k_eff, -1)
+        ok_f = cand_ok.unsqueeze(-1).to(dtype)
+
+        h = self.match_mlp(torch.cat([cand_feats, s_emb], dim=-1)) * ok_f
+        h_for_max = torch.where(cand_ok.unsqueeze(-1), h, torch.full_like(h, -1e4))
+        c_max = h_for_max.max(dim=1, keepdim=True).values
+        has_any = cand_ok.any(dim=1, keepdim=True).unsqueeze(-1)
+        c_max = torch.where(has_any, c_max, torch.zeros_like(c_max)).expand(-1, k_eff, -1)
+        cnt = ok_f.sum(dim=1, keepdim=True).clamp(min=1.0)
+        c_mean = (h.sum(dim=1, keepdim=True) / cnt).expand(-1, k_eff, -1)
+
+        a_pair = self.arb_mlp(torch.cat([h, c_max, c_mean], dim=-1)).squeeze(-1)
+        a_pair = torch.where(cand_ok, a_pair, torch.full_like(a_pair, NEG))
+
+        if use_fast_train_scatter and not torch.jit.is_tracing():
+            flat_slot = (cand_trk * N_SURFACES + seg_surf.unsqueeze(1)).reshape(-1)
+            a_st_flat = torch.full((n_trk * N_SURFACES,), NEG, device=device, dtype=dtype)
+            a_st_flat.scatter_reduce_(0, flat_slot, a_pair.reshape(-1).to(dtype), reduce="amax", include_self=True)
+            has_cnt = torch.zeros((n_trk * N_SURFACES,), device=device, dtype=torch.int32)
+            has_cnt.scatter_add_(0, flat_slot, cand_ok.reshape(-1).to(torch.int32))
+            a_st, has_st = a_st_flat.view(n_trk, N_SURFACES), (has_cnt > 0).view(n_trk, N_SURFACES)
+        else:
+            a_st, has_st = self._pool_to_stations_onnx_safe(a_pair.to(dtype), cand_trk, cand_ok, seg_surf, n_trk)
+
+        any_st = has_st.any(dim=1)
+        base = torch.where(any_st, a_st.max(dim=1).values, self.empty_logit.expand(n_trk))
+        a_feat = torch.where(has_st, a_st.clamp(-12.0, 12.0), torch.full_like(a_st, -12.0))
+        return base + self.station_mlp(torch.cat([a_feat, has_st.to(dtype), trk_preach, trk_ctx], dim=-1)).squeeze(-1)

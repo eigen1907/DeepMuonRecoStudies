@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Full-scale (249k-ready) streaming Stage 1 Propagator + Stage 2 CompetitionMLP/Top-K HP sweep,
+"""Full-scale (249k-ready) streaming Stage 1 Propagator + Stage 2 DeepSets Arbitration Matcher,
 Stage 05 prediction export, and Stage 07 CMSSW ONNX export.
 
-Memory-safe for 150k train events (~210M tracks) on a 32-48 GB Condor GPU worker:
-  - Stage 1 streams train.h5 in event chunks (default 15,000 events ~ 8 GB RAM).
-  - Stage 2 extracts 25 competition features ONCE per Propagator to local NVMe float16 memmap,
-    then sweeps multiple CompetitionMLP HP presets in minutes + produces Top-K baseline for free.
+Memory- and disk-safe for 150k train events (~210M tracks) on a Condor GPU worker:
+  - Stage 1 streams train.h5 in event chunks (default 8,000 events) with background HDF5 prefetch.
+  - Stage 2 streams event chunks (default 2,000 events) with zero extra disk cache: builds
+    per-segment Top-K cylindrical candidate tensors on GPU (~150-680 MB VRAM) and trains
+    `DeepSetsStationMatcher` end-to-end with per-epoch val subset calibration.
   - Exports Stage 05 Flat CSR val/test predictions and Stage 07 CMSSW-ready model.onnx (opset 17, IR<=8).
 """
 
@@ -16,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 import copy
 from dataclasses import asdict, dataclass
 import json
+import math
 from pathlib import Path
 import time
 
@@ -27,16 +29,17 @@ import torch.nn.functional as F
 
 from studies.propagator.export_onnx import export_and_verify
 from studies.propagator.matchers import (
-    CompetitionMLPMatcher,
+    PAIR_FEAT_DIM,
+    DeepSetsStationMatcher,
+    build_seg_topk_candidates,
     compute_pair_geometry,
-    extract_competition_features,
+    compute_track_ctx,
     score_topk_matcher,
 )
 from studies.propagator.models import build_propagator
 from studies.propagator.physics import (
     N_BARREL,
     N_SURFACES,
-    SURFACE_NAMES,
     build_oracle_prop_outputs,
     encode_prop_targets,
     load_track_outer_cyl_np,
@@ -44,30 +47,30 @@ from studies.propagator.physics import (
     wrap_angle_safe,
 )
 
+CYL_PROP_KEYS = ("r", "phi", "z", "d_r", "d_phi", "d_z", "err_r", "err_phi", "err_z", "p_reach")
+TOPK_PROP_KEYS = ("p_reach", "x", "y", "z", "dir_x", "dir_y", "dir_z", "err1", "err2")
+
 
 # ---------------------------------------------------------------------------
-# Stage 2 CompetitionMLP Hyperparameter Sweep Presets
+# Stage 2 DeepSets Arbitration Matcher Presets
 # ---------------------------------------------------------------------------
 @dataclass(frozen=True)
 class MatcherPreset:
     name: str
+    k_cand: int
+    emb_dim: int
     hidden_dim: int
-    num_layers: int
-    dropout: float
-    pos_weight: float
-    focal_gamma: float
-    lr: float
-    epochs: int
+    dropout: float = 0.0
+    pos_weight: float = 50.0
+    focal_gamma: float = 2.0
+    lr: float = 2.0e-3
+    epochs: int = 8
+    batch_evs: int = 32
     weight_decay: float = 1e-4
 
 
 DEFAULT_MATCHER_PRESETS: list[MatcherPreset] = [
-    MatcherPreset("h64x3_pw20_g0", 64, 3, 0.0, 20.0, 0.0, 2e-3, 12),
-    MatcherPreset("h64x3_pw10_g2", 64, 3, 0.0, 10.0, 2.0, 2e-3, 12),
-    MatcherPreset("h96x3_pw20_g1", 96, 3, 0.0, 20.0, 1.0, 1.5e-3, 12),
-    MatcherPreset("h128x3_pw20_g2", 128, 3, 0.0, 20.0, 2.0, 1.5e-3, 14),
-    MatcherPreset("h128x4_pw50_g2", 128, 4, 0.0, 50.0, 2.0, 1.2e-3, 14),
-    MatcherPreset("h128x4_pw10_g0_d005", 128, 4, 0.05, 10.0, 0.0, 1.5e-3, 14),
+    MatcherPreset("arb-mlp-64", 64, 64, 64, 0.0, 50.0, 2.0, 2.0e-3, 8, 32),
 ]
 
 
@@ -233,14 +236,13 @@ def evaluate_propagator_chunked(
     mono_b = float((np.diff(preach_all[:, :N_BARREL], axis=1) > 1e-4).any(axis=1).mean())
     mono_e = float((np.diff(preach_all[:, N_BARREL:], axis=1) > 1e-4).any(axis=1).mean())
 
-    # Quick 1-thread CPU latency measurement for 1,350 tracks (typical PU200 event)
     prev_threads = torch.get_num_threads()
     torch.set_num_threads(1)
     try:
         cpu_m = copy.deepcopy(model).cpu().eval()
         dummy = torch.randn(1350, 7)
-        dummy[:, 0] = dummy[:, 0].abs() * 30.0 + 40.0  # r ~ 40..100 cm
-        dummy[:, 3] = dummy[:, 3].abs() * 10.0 + 2.0   # p_r > 0
+        dummy[:, 0] = dummy[:, 0].abs() * 30.0 + 40.0
+        dummy[:, 3] = dummy[:, 3].abs() * 10.0 + 2.0
         dummy[:, 6] = 1.0
         for _ in range(3):
             cpu_m(dummy)
@@ -297,7 +299,6 @@ def train_propagator_chunked(
         flush=True,
     )
 
-    # Load compact validation sample (~300k strided tracks from first 4,000 val events) once
     with h5py.File(val_h5, "r") as vf:
         v_offs = np.asarray(vf["track_offsets"][:], dtype=np.int64)
         v_evts = min(len(v_offs) - 1, 4000)
@@ -309,7 +310,6 @@ def train_propagator_chunked(
     del val_raw
     print(f"  val subset: {len(v_idx):,} tracks from {v_evts} events", flush=True)
 
-    # Pre-encode validation batches once on CPU so every epoch only runs forward + loss
     val_batches: list[tuple[torch.Tensor, dict[str, torch.Tensor]]] = []
     with torch.no_grad():
         for vs in range(0, len(val_sub["ocyl7"]), 16384):
@@ -349,7 +349,7 @@ def train_propagator_chunked(
         "prop_px", "prop_py", "prop_pz", "prop_err_x", "prop_err_y", "prop_cov_xy",
     )
     block_sz = 1024
-    blocks_per_sub = 512  # ~524k tracks (~220 MB VRAM) per GPU-resident sub-chunk
+    blocks_per_sub = 512
 
     def _load_chunk(ci: int) -> tuple[dict[str, np.ndarray], np.ndarray]:
         ev0, ev1 = chunks[ci]
@@ -499,127 +499,152 @@ def train_propagator_chunked(
 
 
 # ---------------------------------------------------------------------------
-# Stage 2: Streaming Memmap Feature Extraction + CompetitionMLP Sweep
+# Stage 2: Zero-Cache Streaming DeepSets Arbitration Matcher
 # ---------------------------------------------------------------------------
-@torch.no_grad()
-def extract_split_features_memmap(
-    prop_model: nn.Module | None,
+def _read_matcher_raw_chunk(
     h5_path: Path,
-    cache_dir: Path,
-    split_name: str,
-    device: torch.device,
-    event_chunk: int = 500,
-    prop_batch: int = 65536,
-) -> dict[str, Path]:
-    """Stream split through Neural Propagator (or Oracle CMSSW true if prop_model is None) into NVMe memmap.
-
-    Keeps each event_chunk (~700k tracks) GPU-resident so per-event slicing has zero H2D/D2H round-trips.
-    """
-    t0 = time.perf_counter()
-    if prop_model is not None:
-        prop_model.eval()
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    f_path = cache_dir / f"{split_name}_feats.f16"
-    y_path = cache_dir / f"{split_name}_target.u8"
-    m_path = cache_dir / f"{split_name}_matched.i8"
-    tk_path = cache_dir / f"{split_name}_topk.f32"
-    off_path = cache_dir / f"{split_name}_offsets.i64"
-
+    ev0: int,
+    ev1: int,
+    *,
+    oracle_prop: bool,
+    include_labels: bool = True,
+) -> dict:
+    """Read raw track + segment arrays for events [ev0, ev1) from Flat CSR HDF5."""
     with h5py.File(h5_path, "r") as hf:
-        trk_off = np.asarray(hf["track_offsets"][:], dtype=np.int64)
-        dt_off = np.asarray(hf["dt_seg_offsets"][:], dtype=np.int64)
-        csc_off = np.asarray(hf["csc_seg_offsets"][:], dtype=np.int64)
-        gem_off = np.asarray(hf["gem_seg_offsets"][:], dtype=np.int64)
-        n_evt = len(trk_off) - 1
-        n_trk_total = int(trk_off[-1])
+        trk_off = np.asarray(hf["track_offsets"][ev0 : ev1 + 1], dtype=np.int64)
+        dt_off = np.asarray(hf["dt_seg_offsets"][ev0 : ev1 + 1], dtype=np.int64)
+        csc_off = np.asarray(hf["csc_seg_offsets"][ev0 : ev1 + 1], dtype=np.int64)
+        gem_off = np.asarray(hf["gem_seg_offsets"][ev0 : ev1 + 1], dtype=np.int64)
+        t0, t1 = int(trk_off[0]), int(trk_off[-1])
 
-        np.save(off_path, trk_off)
-        feats_mm = np.memmap(f_path, dtype=np.float16, mode="w+", shape=(n_trk_total, 25))
-        y_mm = np.memmap(y_path, dtype=np.uint8, mode="w+", shape=(n_trk_total,))
-        m_mm = np.memmap(m_path, dtype=np.int8, mode="w+", shape=(n_trk_total,))
-        tk_mm = np.memmap(tk_path, dtype=np.float32, mode="w+", shape=(n_trk_total,))
+        if oracle_prop:
+            out: dict = read_prop_chunk(hf, t0, t1, include_labels=include_labels)
+        else:
+            out = {"ocyl7": load_track_outer_cyl_np(hf, t0, t1)}
+            if include_labels:
+                out["is_trk_muon"] = np.asarray(hf["track_is_trk_muon"][t0:t1], dtype=np.uint8)
+                out["is_matched_muon"] = np.asarray(hf["track_is_matched_muon"][t0:t1], dtype=np.int8)
 
-        keys = ("p_reach", "x", "y", "z", "dir_x", "dir_y", "dir_z", "err1", "err2")
-        sub_bufs = (
-            torch.zeros(4096, device=device, dtype=torch.long),
-            torch.ones(4096, device=device, dtype=torch.long),
-            torch.full((4096,), 2, device=device, dtype=torch.long),
-        )
-        for ev_s in range(0, n_evt, event_chunk):
-            ev_e = min(ev_s + event_chunk, n_evt)
-            t_s, t_e = int(trk_off[ev_s]), int(trk_off[ev_e])
-            if prop_model is None:
-                raw_c = read_prop_chunk(hf, t_s, t_e)
-                ocyl7_c = raw_c["ocyl7"]
-                y_mm[t_s:t_e] = raw_c["is_trk_muon"]
-                m_mm[t_s:t_e] = raw_c["is_matched_muon"]
+        out["trk_off"] = trk_off - t0
+        for pref, off in (("dt_seg", dt_off), ("csc_seg", csc_off), ("gem_seg", gem_off)):
+            a, b = int(off[0]), int(off[-1])
+            out[f"{pref}_off"] = off - a
+            if b > a:
+                out[f"{pref}_pos"] = np.stack(
+                    [hf[f"{pref}_pos_x"][a:b], hf[f"{pref}_pos_y"][a:b], hf[f"{pref}_pos_z"][a:b]], axis=-1
+                ).astype(np.float32)
+                out[f"{pref}_dir"] = np.stack(
+                    [hf[f"{pref}_dir_x"][a:b], hf[f"{pref}_dir_y"][a:b], hf[f"{pref}_dir_z"][a:b]], axis=-1
+                ).astype(np.float32)
             else:
-                raw_c = None
-                ocyl7_c = load_track_outer_cyl_np(hf, t_s, t_e)
-                y_mm[t_s:t_e] = np.asarray(hf["track_is_trk_muon"][t_s:t_e], dtype=np.uint8)
-                m_mm[t_s:t_e] = np.asarray(hf["track_is_matched_muon"][t_s:t_e], dtype=np.int8)
+                out[f"{pref}_pos"] = np.empty((0, 3), dtype=np.float32)
+                out[f"{pref}_dir"] = np.empty((0, 3), dtype=np.float32)
+    return out
 
-            # Batch propagate (or convert Oracle CMSSW true) directly into GPU-resident buffers
-            n_c = t_e - t_s
-            ocyl7_g = torch.from_numpy(ocyl7_c).to(device, non_blocking=True)
-            p_cache_g = {k: torch.empty((n_c, N_SURFACES), device=device, dtype=torch.float32) for k in keys}
-            for bs in range(0, n_c, prop_batch):
-                be = min(bs + prop_batch, n_c)
-                trk_b = ocyl7_g[bs:be]
-                if prop_model is not None:
-                    pout = prop_model(trk_b)
-                else:
-                    assert raw_c is not None
-                    pout = build_oracle_prop_outputs(
-                        trk_b,
-                        torch.from_numpy(raw_c["prop_valid"][bs:be]).to(device, non_blocking=True),
-                        torch.from_numpy(raw_c["prop_x"][bs:be]).to(device, non_blocking=True),
-                        torch.from_numpy(raw_c["prop_y"][bs:be]).to(device, non_blocking=True),
-                        torch.from_numpy(raw_c["prop_z"][bs:be]).to(device, non_blocking=True),
-                        torch.from_numpy(raw_c["prop_px"][bs:be]).to(device, non_blocking=True),
-                        torch.from_numpy(raw_c["prop_py"][bs:be]).to(device, non_blocking=True),
-                        torch.from_numpy(raw_c["prop_pz"][bs:be]).to(device, non_blocking=True),
-                        torch.from_numpy(raw_c["prop_err_x"][bs:be]).to(device, non_blocking=True),
-                        torch.from_numpy(raw_c["prop_err_y"][bs:be]).to(device, non_blocking=True),
-                        torch.from_numpy(raw_c["prop_cov_xy"][bs:be]).to(device, non_blocking=True),
-                    )
-                for k in keys:
-                    p_cache_g[k][bs:be] = pout[k]
-            del raw_c, ocyl7_c
 
-            d0, d1 = int(dt_off[ev_s]), int(dt_off[ev_e])
-            c0, c1 = int(csc_off[ev_s]), int(csc_off[ev_e])
-            g0, g1 = int(gem_off[ev_s]), int(gem_off[ev_e])
+@torch.no_grad()
+def _build_matcher_chunk_tensors(
+    raw: dict,
+    prop_model: nn.Module | None,
+    k_cand: int,
+    device: torch.device,
+    *,
+    to_cpu: bool = False,
+    sub_events: int = 250,
+    prop_batch: int = 65536,
+    compute_topk: bool = False,
+) -> dict:
+    """Build contiguous flat per-segment Top-K candidate tensors for an event chunk on GPU.
 
-            def _load_seg_gpu(pref: str, a: int, b: int) -> tuple[torch.Tensor, torch.Tensor]:
-                if b <= a:
-                    e = torch.empty((0, 3), device=device, dtype=torch.float32)
-                    return e, e
-                pos = np.stack([hf[f"{pref}_pos_x"][a:b], hf[f"{pref}_pos_y"][a:b], hf[f"{pref}_pos_z"][a:b]], -1).astype(np.float32)
-                dr = np.stack([hf[f"{pref}_dir_x"][a:b], hf[f"{pref}_dir_y"][a:b], hf[f"{pref}_dir_z"][a:b]], -1).astype(np.float32)
-                return torch.from_numpy(pos).to(device, non_blocking=True), torch.from_numpy(dr).to(device, non_blocking=True)
+    Processes sub-chunks of `sub_events` (~350k tracks) so peak extraction VRAM stays < 1.5 GB.
+    """
+    trk_off = raw["trk_off"]
+    dt_off, csc_off, gem_off = raw["dt_seg_off"], raw["csc_seg_off"], raw["gem_seg_off"]
+    n_ev = len(trk_off) - 1
+    n_trk_total = int(trk_off[-1])
 
-            dt_pos_g, dt_dir_g = _load_seg_gpu("dt_seg", d0, d1)
-            csc_pos_g, csc_dir_g = _load_seg_gpu("csc_seg", c0, c1)
-            gem_pos_g, gem_dir_g = _load_seg_gpu("gem_seg", g0, g1)
+    cf_list: list[torch.Tensor] = []
+    ct_list: list[torch.Tensor] = []
+    cok_list: list[torch.Tensor] = []
+    ss_list: list[torch.Tensor] = []
+    pr_list: list[torch.Tensor] = []
+    tc_list: list[torch.Tensor] = []
+    tk_list: list[np.ndarray] = []
+    seg_off = np.zeros(n_ev + 1, dtype=np.int64)
+    seg_acc = 0
 
-            feats_g = torch.empty((n_c, 25), device=device, dtype=torch.float16)
-            tk_g = torch.empty((n_c,), device=device, dtype=torch.float32)
+    sub_bufs = (
+        torch.zeros(4096, device=device, dtype=torch.long),
+        torch.ones(4096, device=device, dtype=torch.long),
+        torch.full((4096,), 2, device=device, dtype=torch.long),
+    )
+    need_keys = tuple(dict.fromkeys((*CYL_PROP_KEYS, *(TOPK_PROP_KEYS if compute_topk else ()))))
 
+    for ev_s in range(0, n_ev, sub_events):
+        ev_e = min(ev_s + sub_events, n_ev)
+        t_s, t_e = int(trk_off[ev_s]), int(trk_off[ev_e])
+        n_c = t_e - t_s
+        if n_c == 0:
             for ev in range(ev_s, ev_e):
-                lt0, lt1 = int(trk_off[ev]) - t_s, int(trk_off[ev + 1]) - t_s
-                if lt1 <= lt0:
-                    continue
-                trk_mom = ocyl7_g[lt0:lt1, 3:6]
-                pout_e = {k: p_cache_g[k][lt0:lt1] for k in keys}
+                seg_off[ev + 1] = seg_acc
+            continue
 
-                ld0, ld1 = int(dt_off[ev]) - d0, int(dt_off[ev + 1]) - d0
-                lc0, lc1 = int(csc_off[ev]) - c0, int(csc_off[ev + 1]) - c0
-                lg0, lg1 = int(gem_off[ev]) - g0, int(gem_off[ev + 1]) - g0
-                n_d, n_c_s, n_g = ld1 - ld0, lc1 - lc0, lg1 - lg0
+        ocyl7_g = torch.from_numpy(raw["ocyl7"][t_s:t_e]).to(device, non_blocking=True)
+        p_cache = {k: torch.empty((n_c, N_SURFACES), device=device, dtype=torch.float32) for k in need_keys}
+        for bs in range(0, n_c, prop_batch):
+            be = min(bs + prop_batch, n_c)
+            trk_b = ocyl7_g[bs:be]
+            if prop_model is not None:
+                pout = prop_model(trk_b)
+            else:
+                gs, ge = t_s + bs, t_s + be
+                pout = build_oracle_prop_outputs(
+                    trk_b,
+                    torch.from_numpy(raw["prop_valid"][gs:ge]).to(device, non_blocking=True),
+                    torch.from_numpy(raw["prop_x"][gs:ge]).to(device, non_blocking=True),
+                    torch.from_numpy(raw["prop_y"][gs:ge]).to(device, non_blocking=True),
+                    torch.from_numpy(raw["prop_z"][gs:ge]).to(device, non_blocking=True),
+                    torch.from_numpy(raw["prop_px"][gs:ge]).to(device, non_blocking=True),
+                    torch.from_numpy(raw["prop_py"][gs:ge]).to(device, non_blocking=True),
+                    torch.from_numpy(raw["prop_pz"][gs:ge]).to(device, non_blocking=True),
+                    torch.from_numpy(raw["prop_err_x"][gs:ge]).to(device, non_blocking=True),
+                    torch.from_numpy(raw["prop_err_y"][gs:ge]).to(device, non_blocking=True),
+                    torch.from_numpy(raw["prop_cov_xy"][gs:ge]).to(device, non_blocking=True),
+                )
+            for k in need_keys:
+                p_cache[k][bs:be] = pout[k]
 
-                pos_t = torch.cat([dt_pos_g[ld0:ld1], csc_pos_g[lc0:lc1], gem_pos_g[lg0:lg1]], dim=0)
-                dir_t = torch.cat([dt_dir_g[ld0:ld1], csc_dir_g[lc0:lc1], gem_dir_g[lg0:lg1]], dim=0)
+        trk_ctx_sub = compute_track_ctx(ocyl7_g).half()
+        pr_sub = p_cache["p_reach"].half()
+        pr_list.append(pr_sub.cpu() if to_cpu else pr_sub)
+        tc_list.append(trk_ctx_sub.cpu() if to_cpu else trk_ctx_sub)
+
+        d0, d1 = int(dt_off[ev_s]), int(dt_off[ev_e])
+        c0, c1 = int(csc_off[ev_s]), int(csc_off[ev_e])
+        g0, g1 = int(gem_off[ev_s]), int(gem_off[ev_e])
+        dt_p = torch.from_numpy(raw["dt_seg_pos"][d0:d1]).to(device, non_blocking=True)
+        dt_d = torch.from_numpy(raw["dt_seg_dir"][d0:d1]).to(device, non_blocking=True)
+        csc_p = torch.from_numpy(raw["csc_seg_pos"][c0:c1]).to(device, non_blocking=True)
+        csc_d = torch.from_numpy(raw["csc_seg_dir"][c0:c1]).to(device, non_blocking=True)
+        gem_p = torch.from_numpy(raw["gem_seg_pos"][g0:g1]).to(device, non_blocking=True)
+        gem_d = torch.from_numpy(raw["gem_seg_dir"][g0:g1]).to(device, non_blocking=True)
+
+        tk_sub = torch.empty((n_c,), device=device, dtype=torch.float32) if compute_topk else None
+
+        for ev in range(ev_s, ev_e):
+            lt0, lt1 = int(trk_off[ev]) - t_s, int(trk_off[ev + 1]) - t_s
+            if lt1 <= lt0:
+                seg_off[ev + 1] = seg_acc
+                continue
+            ld0, ld1 = int(dt_off[ev]) - d0, int(dt_off[ev + 1]) - d0
+            lc0, lc1 = int(csc_off[ev]) - c0, int(csc_off[ev + 1]) - c0
+            lg0, lg1 = int(gem_off[ev]) - g0, int(gem_off[ev + 1]) - g0
+            n_d, n_c_s, n_g = ld1 - ld0, lc1 - lc0, lg1 - lg0
+            n_seg_ev = n_d + n_c_s + n_g
+
+            if n_seg_ev > 0:
+                pos_t = torch.cat([dt_p[ld0:ld1], csc_p[lc0:lc1], gem_p[lg0:lg1]], dim=0)
+                dir_t = torch.cat([dt_d[ld0:ld1], csc_d[lc0:lc1], gem_d[lg0:lg1]], dim=0)
                 if max(n_d, n_c_s, n_g) <= sub_bufs[0].shape[0]:
                     sub_t = torch.cat([sub_bufs[0][:n_d], sub_bufs[1][:n_c_s], sub_bufs[2][:n_g]], dim=0)
                 else:
@@ -628,34 +653,194 @@ def extract_split_features_memmap(
                         torch.ones(n_c_s, device=device, dtype=torch.long),
                         torch.full((n_g,), 2, device=device, dtype=torch.long),
                     ])
+                p_ev = {k: p_cache[k][lt0:lt1] for k in CYL_PROP_KEYS}
+                cf, ct, cok, ssurf = build_seg_topk_candidates(p_ev, pos_t, dir_t, sub_t, k_cand=k_cand, pad_to_k=True)
+                if to_cpu:
+                    cf_list.append(cf.half().cpu())
+                    ct_list.append(ct.to(torch.int32).cpu())
+                    cok_list.append(cok.cpu())
+                    ss_list.append(ssurf.to(torch.uint8).cpu())
+                else:
+                    cf_list.append(cf.half())
+                    ct_list.append(ct.to(torch.int32))
+                    cok_list.append(cok)
+                    ss_list.append(ssurf.to(torch.uint8))
+                seg_acc += n_seg_ev
+                if tk_sub is not None:
+                    p_tk = {k: p_cache[k][lt0:lt1] for k in TOPK_PROP_KEYS}
+                    tk_sub[lt0:lt1] = score_topk_matcher(compute_pair_geometry(p_tk, pos_t, dir_t, sub_t))
+            elif tk_sub is not None:
+                tk_sub[lt0:lt1] = 0.0
+            seg_off[ev + 1] = seg_acc
 
-                pair = compute_pair_geometry(pout_e, pos_t, dir_t, sub_t)
-                feats_g[lt0:lt1] = extract_competition_features(trk_mom, pout_e, pair).to(torch.float16)
-                tk_g[lt0:lt1] = score_topk_matcher(pair)
+        if tk_sub is not None:
+            tk_list.append(tk_sub.cpu().numpy())
+        del ocyl7_g, p_cache, dt_p, dt_d, csc_p, csc_d, gem_p, gem_d
 
-            feats_mm[t_s:t_e] = feats_g.cpu().numpy()
-            tk_mm[t_s:t_e] = tk_g.cpu().numpy()
-            del ocyl7_g, p_cache_g, feats_g, tk_g, dt_pos_g, dt_dir_g, csc_pos_g, csc_dir_g, gem_pos_g, gem_dir_g
+    dst = torch.device("cpu") if to_cpu else device
+    out_d: dict = {
+        "cand_feats": torch.cat(cf_list, dim=0) if cf_list else torch.empty((0, k_cand, PAIR_FEAT_DIM), device=dst, dtype=torch.float16),
+        "cand_trk": torch.cat(ct_list, dim=0) if ct_list else torch.empty((0, k_cand), device=dst, dtype=torch.int32),
+        "cand_ok": torch.cat(cok_list, dim=0) if cok_list else torch.empty((0, k_cand), device=dst, dtype=torch.bool),
+        "seg_surf": torch.cat(ss_list, dim=0) if ss_list else torch.empty((0,), device=dst, dtype=torch.uint8),
+        "trk_preach": torch.cat(pr_list, dim=0) if pr_list else torch.empty((0, N_SURFACES), device=dst, dtype=torch.float16),
+        "trk_ctx": torch.cat(tc_list, dim=0) if tc_list else torch.empty((0, 2), device=dst, dtype=torch.float16),
+        "seg_off": seg_off,
+        "trk_off": trk_off,
+        "n_events": n_ev,
+        "n_tracks": n_trk_total,
+    }
+    if "is_trk_muon" in raw:
+        y_t = torch.from_numpy(raw["is_trk_muon"])
+        out_d["y"] = y_t if to_cpu else y_t.to(device, non_blocking=True)
+    if compute_topk:
+        out_d["topk"] = np.concatenate(tk_list, axis=0) if tk_list else np.empty((0,), dtype=np.float32)
+    return out_d
 
-            if ev_e % 20000 == 0 or ev_e == n_evt:
+
+def _assemble_event_batch(
+    chunk: dict,
+    ev_ids: np.ndarray | range,
+    k_cand: int,
+    device: torch.device,
+    *,
+    need_y: bool,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None] | None:
+    """Slice & concatenate a mini-batch of events into one contiguous super-event batch on `device`."""
+    seg_off = chunk["seg_off"]
+    trk_off = chunk["trk_off"]
+    c_feats, c_trk, c_ok, c_surf = chunk["cand_feats"], chunk["cand_trk"], chunk["cand_ok"], chunk["seg_surf"]
+    c_pr, c_tc = chunk["trk_preach"], chunk["trk_ctx"]
+    c_y = chunk.get("y") if need_y else None
+
+    cf_l, ct_l, cok_l, ss_l, pr_l, tc_l, y_l = [], [], [], [], [], [], []
+    trk_acc = 0
+    for ei in ev_ids:
+        t0, t1 = int(trk_off[ei]), int(trk_off[ei + 1])
+        if t1 <= t0:
+            continue
+        s0, s1 = int(seg_off[ei]), int(seg_off[ei + 1])
+        if s1 > s0:
+            cf_l.append(c_feats[s0:s1])
+            ct_l.append(c_trk[s0:s1].to(torch.long) + trk_acc)
+            cok_l.append(c_ok[s0:s1])
+            ss_l.append(c_surf[s0:s1].to(torch.long))
+        pr_l.append(c_pr[t0:t1])
+        tc_l.append(c_tc[t0:t1])
+        if c_y is not None:
+            y_l.append(c_y[t0:t1])
+        trk_acc += t1 - t0
+
+    if trk_acc == 0:
+        return None
+
+    if cf_l:
+        cf_b = torch.cat(cf_l, dim=0).to(device, dtype=torch.float32, non_blocking=True)
+        ct_b = torch.cat(ct_l, dim=0).to(device, dtype=torch.long, non_blocking=True)
+        cok_b = torch.cat(cok_l, dim=0).to(device, dtype=torch.bool, non_blocking=True)
+        ss_b = torch.cat(ss_l, dim=0).to(device, dtype=torch.long, non_blocking=True)
+    else:
+        cf_b = torch.empty((0, k_cand, PAIR_FEAT_DIM), device=device, dtype=torch.float32)
+        ct_b = torch.empty((0, k_cand), device=device, dtype=torch.long)
+        cok_b = torch.empty((0, k_cand), device=device, dtype=torch.bool)
+        ss_b = torch.empty((0,), device=device, dtype=torch.long)
+
+    pr_b = torch.cat(pr_l, dim=0).to(device, dtype=torch.float32, non_blocking=True)
+    tc_b = torch.cat(tc_l, dim=0).to(device, dtype=torch.float32, non_blocking=True)
+    y_b = torch.cat(y_l, dim=0).to(device, dtype=torch.float32, non_blocking=True) if c_y is not None else None
+    return cf_b, ct_b, cok_b, ss_b, pr_b, tc_b, y_b
+
+
+@torch.no_grad()
+def _score_cached_chunk(
+    model: DeepSetsStationMatcher,
+    chunk: dict,
+    device: torch.device,
+    batch_evs: int = 32,
+) -> np.ndarray:
+    """Predict sigmoid scores for all tracks in an extracted chunk dict."""
+    model.eval()
+    n_ev = chunk["n_events"]
+    out = np.empty(chunk["n_tracks"], dtype=np.float32)
+    trk_off = chunk["trk_off"]
+    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
+    amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
+    for s in range(0, n_ev, batch_evs):
+        e = min(s + batch_evs, n_ev)
+        t0, t1 = int(trk_off[s]), int(trk_off[e])
+        if t1 <= t0:
+            continue
+        batch = _assemble_event_batch(chunk, range(s, e), model.k_cand, device, need_y=False)
+        assert batch is not None
+        cf_b, ct_b, cok_b, ss_b, pr_b, tc_b, _ = batch
+        with torch.amp.autocast("cuda", enabled=(device.type == "cuda"), dtype=amp_dtype):
+            logits = model(cf_b, ct_b, cok_b, ss_b, pr_b, tc_b, True)
+        out[t0:t1] = torch.sigmoid(logits.float()).cpu().numpy()
+    return out
+
+
+@torch.no_grad()
+def predict_matcher_streaming(
+    model: DeepSetsStationMatcher,
+    prop_model: nn.Module | None,
+    h5_path: Path,
+    device: torch.device,
+    *,
+    chunk_events: int = 2000,
+    batch_evs: int = 32,
+    compute_topk: bool = False,
+    split_name: str = "eval",
+) -> dict[str, np.ndarray]:
+    """Stream an entire split (val or test) through Propagator/Oracle + DeepSetsStationMatcher."""
+    t0 = time.perf_counter()
+    model.eval()
+    if prop_model is not None:
+        prop_model.eval()
+    oracle_prop = prop_model is None
+
+    with h5py.File(h5_path, "r") as hf:
+        trk_off = np.asarray(hf["track_offsets"][:], dtype=np.int64)
+    n_ev = len(trk_off) - 1
+    n_trk = int(trk_off[-1])
+    chunks = [(s, min(s + chunk_events, n_ev)) for s in range(0, n_ev, chunk_events)]
+
+    scores = np.empty(n_trk, dtype=np.float32)
+    targets = np.empty(n_trk, dtype=np.uint8)
+    matched = np.empty(n_trk, dtype=np.int8)
+    topk = np.empty(n_trk, dtype=np.float32) if compute_topk else None
+
+    with ThreadPoolExecutor(max_workers=1) as io_pool:
+        next_fut = io_pool.submit(
+            _read_matcher_raw_chunk, h5_path, chunks[0][0], chunks[0][1],
+            oracle_prop=oracle_prop, include_labels=True,
+        )
+        for ci, (ev0, ev1) in enumerate(chunks):
+            raw = next_fut.result()
+            if ci + 1 < len(chunks):
+                next_fut = io_pool.submit(
+                    _read_matcher_raw_chunk, h5_path, chunks[ci + 1][0], chunks[ci + 1][1],
+                    oracle_prop=oracle_prop, include_labels=True,
+                )
+            t_s, t_e = int(trk_off[ev0]), int(trk_off[ev1])
+            targets[t_s:t_e] = raw["is_trk_muon"]
+            matched[t_s:t_e] = raw["is_matched_muon"]
+            chunk_g = _build_matcher_chunk_tensors(
+                raw, prop_model, model.k_cand, device, to_cpu=False, compute_topk=compute_topk,
+            )
+            scores[t_s:t_e] = _score_cached_chunk(model, chunk_g, device, batch_evs=batch_evs)
+            if topk is not None:
+                topk[t_s:t_e] = chunk_g["topk"]
+            del raw, chunk_g
+            if (ci + 1) % 10 == 0 or ci + 1 == len(chunks):
                 print(
-                    f"  [extract {split_name:5s}] {ev_e:6,d}/{n_evt:,} evts ({time.perf_counter()-t0:.1f}s)",
+                    f"  [predict {split_name:4s}] {ev1:6,d}/{n_ev:,} evts ({time.perf_counter()-t0:.1f}s)",
                     flush=True,
                 )
 
-        feats_mm.flush()
-        y_mm.flush()
-        m_mm.flush()
-        tk_mm.flush()
-
-    return {
-        "feats": f_path,
-        "target": y_path,
-        "matched": m_path,
-        "topk": tk_path,
-        "offsets": Path(str(off_path) + ".npy"),
-        "n_tracks": n_trk_total,
-    }
+    res = {"scores": scores, "target": targets, "matched": matched, "offsets": trk_off}
+    if topk is not None:
+        res["topk"] = topk
+    return res
 
 
 def compute_metrics_val_test(
@@ -671,8 +856,7 @@ def compute_metrics_val_test(
     t_neg = test_scores[test_y == 0]
     t_truth_trk = test_scores[(test_matched == 1) & (test_y == 1)]
 
-    # Fast histogram AUROC (10,000 bins in [0, 1])
-    edges = np.linspace(0.0, 1.0, 10_001, dtype=np.float64)
+    edges = np.linspace(0.0, 1.0, 100_001, dtype=np.float64)
     hp, _ = np.histogram(t_pos, bins=edges)
     hn, _ = np.histogram(t_neg, bins=edges)
     tpr_c = np.r_[1.0, 1.0 - np.cumsum(hp) / max(hp.sum(), 1)]
@@ -680,7 +864,7 @@ def compute_metrics_val_test(
     auroc = float(-np.trapezoid(tpr_c, fpr_c))
 
     wps = {}
-    for target_tpr, tag in [(0.95, "95"), (0.99, "99"), (0.995, "99.5"), (0.999, "99.9"), (0.9999, "99.99")]:
+    for target_tpr, tag in [(0.95, "95"), (0.99, "99"), (0.995, "99.5"), (0.999, "99.9"), (0.9995, "99.95"), (0.9999, "99.99")]:
         thr = float(np.quantile(v_pos, 1.0 - target_tpr))
         wps[tag] = {
             "tpr_requested": target_tpr,
@@ -697,154 +881,223 @@ def compute_metrics_val_test(
     }
 
 
-@torch.no_grad()
-def predict_matcher_memmap(
-    model: nn.Module,
-    feats_path: Path,
-    n_tracks: int,
-    device: torch.device,
-    batch_size: int = 262144,
-) -> np.ndarray:
-    model.eval()
-    mm = np.memmap(feats_path, dtype=np.float16, mode="r", shape=(n_tracks, 25))
-    out = np.empty(n_tracks, dtype=np.float32)
-    use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
-    amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
-    for s in range(0, n_tracks, batch_size):
-        e = min(s + batch_size, n_tracks)
-        x = torch.from_numpy(np.array(mm[s:e])).to(device, non_blocking=True).float()
-        with torch.amp.autocast("cuda", enabled=(device.type == "cuda"), dtype=amp_dtype):
-            logits = model(x)
-        out[s:e] = torch.sigmoid(logits.float()).cpu().numpy()
-    return out
-
-
 def train_one_matcher(
     preset: MatcherPreset,
-    tr_info: dict,
-    va_info: dict,
-    te_info: dict,
+    prop_model: nn.Module | None,
+    train_h5: Path,
+    val_h5: Path,
+    test_h5: Path,
     out_ckpt: Path,
     device: torch.device,
-    batch_size: int = 32768,
-    chunk_tracks: int = 8_000_000,
+    *,
+    chunk_events: int = 2000,
+    val_subset_events: int = 4000,
+    compute_topk: bool = False,
     seed: int = 42,
-) -> tuple[dict, np.ndarray, np.ndarray]:
+) -> tuple[dict, dict[str, np.ndarray], dict[str, np.ndarray]]:
+    """Train one `DeepSetsStationMatcher` via zero-cache GPU streaming + full val/test evaluation."""
     torch.manual_seed(seed)
     np.random.seed(seed)
+    if device.type == "cuda":
+        torch.cuda.manual_seed_all(seed)
+
+    oracle_prop = prop_model is None
+    if prop_model is not None:
+        prop_model.eval()
 
     model_kwargs = {
-        "in_dim": 25,
+        "k_cand": preset.k_cand,
+        "emb_dim": preset.emb_dim,
         "hidden_dim": preset.hidden_dim,
-        "num_layers": preset.num_layers,
         "dropout": preset.dropout,
     }
-    model = CompetitionMLPMatcher(**model_kwargs).to(device)
+    model = DeepSetsStationMatcher(**model_kwargs).to(device)
     n_params = sum(p.numel() for p in model.parameters())
-    opt = torch.optim.AdamW(
-        model.parameters(),
-        lr=preset.lr,
-        weight_decay=preset.weight_decay,
-        fused=(device.type == "cuda"),
+    print(
+        f"\n=== Stage 2 Matcher: {preset.name} (K={preset.k_cand}, D={preset.emb_dim}, h={preset.hidden_dim}, "
+        f"{n_params:,} params, ep={preset.epochs}, batch_evs={preset.batch_evs}, lr={preset.lr}) ===",
+        flush=True,
     )
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=preset.epochs, eta_min=preset.lr * 0.02)
+
+    with h5py.File(train_h5, "r") as hf:
+        n_train_ev = len(hf["track_offsets"]) - 1
+    with h5py.File(val_h5, "r") as hf:
+        n_val_ev = len(hf["track_offsets"]) - 1
+
+    train_chunks = [(s, min(s + chunk_events, n_train_ev)) for s in range(0, n_train_ev, chunk_events)]
+    v_ev_sub = min(n_val_ev, val_subset_events)
+    print(
+        f"  train={n_train_ev:,} evts in {len(train_chunks)} chunks of {chunk_events} evts | "
+        f"per-epoch val subset={v_ev_sub:,} evts",
+        flush=True,
+    )
+
+    # Pre-extract compact validation subset into CPU RAM once (~0.3-1.3 GB) for fast per-epoch checkpointing
+    t_val_load = time.perf_counter()
+    raw_vsub = _read_matcher_raw_chunk(val_h5, 0, v_ev_sub, oracle_prop=oracle_prop, include_labels=True)
+    val_sub_y = raw_vsub["is_trk_muon"].copy()
+    val_sub = _build_matcher_chunk_tensors(raw_vsub, prop_model, preset.k_cand, device, to_cpu=True)
+    del raw_vsub
+    print(
+        f"  cached val subset: {val_sub['n_tracks']:,} tracks, {val_sub['cand_feats'].shape[0]:,} segs "
+        f"({time.perf_counter() - t_val_load:.1f}s)",
+        flush=True,
+    )
+
+    opt = torch.optim.AdamW(
+        model.parameters(), lr=preset.lr, weight_decay=preset.weight_decay, fused=(device.type == "cuda")
+    )
+    steps_per_ep = sum((ev1 - ev0 + preset.batch_evs - 1) // preset.batch_evs for ev0, ev1 in train_chunks)
+    total_steps = max(1, preset.epochs * steps_per_ep)
+    warmup_steps = min(200, max(1, total_steps // 20))
+    min_lr_ratio = 0.02
+
+    def _lr_lambda(step: int) -> float:
+        if step < warmup_steps:
+            return float(step + 1) / float(warmup_steps)
+        prog = float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))
+        return min_lr_ratio + (1.0 - min_lr_ratio) * 0.5 * (1.0 + math.cos(math.pi * min(1.0, prog)))
+
+    sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda=_lr_lambda)
     use_bf16 = device.type == "cuda" and torch.cuda.is_bf16_supported()
     amp_dtype = torch.bfloat16 if use_bf16 else torch.float16
     scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and not use_bf16))
 
-    n_tr = tr_info["n_tracks"]
-    n_va = va_info["n_tracks"]
-    n_te = te_info["n_tracks"]
-
-    tr_x_mm = np.memmap(tr_info["feats"], dtype=np.float16, mode="r", shape=(n_tr, 25))
-    tr_y_mm = np.memmap(tr_info["target"], dtype=np.uint8, mode="r", shape=(n_tr,))
-    va_y = np.array(np.memmap(va_info["target"], dtype=np.uint8, mode="r", shape=(n_va,)))
-    te_y = np.array(np.memmap(te_info["target"], dtype=np.uint8, mode="r", shape=(n_te,)))
-    te_m = np.array(np.memmap(te_info["matched"], dtype=np.int8, mode="r", shape=(n_te,)))
-
-    chunks = [(s, min(s + chunk_tracks, n_tr)) for s in range(0, n_tr, chunk_tracks)]
     best_tnr999 = -1.0
-    best_state = None
+    best_state: dict[str, torch.Tensor] | None = None
     best_ep = 0
     t0 = time.perf_counter()
 
     for ep in range(1, preset.epochs + 1):
         model.train()
-        for ci in np.random.permutation(len(chunks)):
-            cs, ce = chunks[ci]
-            # Move 8M-track chunk (float16 ~400 MB + uint8 ~8 MB) to GPU once; shuffle & slice on GPU
-            xc_g = torch.from_numpy(np.array(tr_x_mm[cs:ce])).to(device, non_blocking=True)
-            yc_g = torch.from_numpy(np.array(tr_y_mm[cs:ce])).to(device, non_blocking=True)
-            n_c = yc_g.shape[0]
-            perm_g = torch.randperm(n_c, device=device)
-            for s in range(0, n_c, batch_size):
-                idx = perm_g[s : s + batch_size]
-                if idx.shape[0] < 256:
-                    continue
-                xb = xc_g[idx].float()
-                yb = yc_g[idx].float()
-                opt.zero_grad(set_to_none=True)
-                with torch.amp.autocast("cuda", enabled=(device.type == "cuda"), dtype=amp_dtype):
-                    logits = model(xb)
-                bce = F.binary_cross_entropy_with_logits(logits.float(), yb, reduction="none")
-                if preset.focal_gamma > 0.0:
-                    p_t = torch.exp(-bce)
-                    bce = ((1.0 - p_t) ** preset.focal_gamma) * bce
-                w = torch.where(yb > 0.5, torch.full_like(yb, preset.pos_weight), torch.ones_like(yb))
-                loss = (bce * w).mean()
-                if use_bf16 or device.type != "cuda":
-                    loss.backward()
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
-                    opt.step()
-                else:
-                    scaler.scale(loss).backward()
-                    scaler.unscale_(opt)
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), 5.0)
-                    scaler.step(opt)
-                    scaler.update()
-            del xc_g, yc_g
-        sched.step()
+        t_ep = time.perf_counter()
+        ep_loss_t = torch.zeros((), device=device)
+        n_steps = 0
 
-        # Evaluate val TNR@99.9% every 2 epochs and at last epoch
-        if ep % 2 == 0 or ep == preset.epochs:
-            va_sc = predict_matcher_memmap(model, va_info["feats"], n_va, device)
-            v_pos = va_sc[va_y == 1]
-            v_neg = va_sc[va_y == 0]
-            thr = float(np.quantile(v_pos, 0.001))
-            tnr = float(np.mean(v_neg < thr))
-            if tnr > best_tnr999:
-                best_tnr999 = tnr
-                best_ep = ep
-                best_state = {k: v.cpu().clone() for k, v in model.state_dict().items()}
+        chunk_order = np.random.permutation(len(train_chunks))
+        with ThreadPoolExecutor(max_workers=1) as io_pool:
+            c0_ev0, c0_ev1 = train_chunks[int(chunk_order[0])]
+            next_fut = io_pool.submit(
+                _read_matcher_raw_chunk, train_h5, c0_ev0, c0_ev1,
+                oracle_prop=oracle_prop, include_labels=True,
+            )
+            for ci_pos in range(len(chunk_order)):
+                raw_c = next_fut.result()
+                if ci_pos + 1 < len(chunk_order):
+                    n_ev0, n_ev1 = train_chunks[int(chunk_order[ci_pos + 1])]
+                    next_fut = io_pool.submit(
+                        _read_matcher_raw_chunk, train_h5, n_ev0, n_ev1,
+                        oracle_prop=oracle_prop, include_labels=True,
+                    )
 
+                chunk_g = _build_matcher_chunk_tensors(raw_c, prop_model, preset.k_cand, device, to_cpu=False)
+                del raw_c
+
+                ev_perm = np.random.permutation(chunk_g["n_events"])
+                for s in range(0, len(ev_perm), preset.batch_evs):
+                    batch = _assemble_event_batch(
+                        chunk_g, ev_perm[s : s + preset.batch_evs], preset.k_cand, device, need_y=True
+                    )
+                    if batch is None:
+                        continue
+                    cf_b, ct_b, cok_b, ss_b, pr_b, tc_b, y_b = batch
+                    assert y_b is not None
+
+                    opt.zero_grad(set_to_none=True)
+                    with torch.amp.autocast("cuda", enabled=(device.type == "cuda"), dtype=amp_dtype):
+                        logits = model(cf_b, ct_b, cok_b, ss_b, pr_b, tc_b, True)
+                    bce = F.binary_cross_entropy_with_logits(logits.float(), y_b, reduction="none")
+                    if preset.focal_gamma > 0.0:
+                        p_t = torch.exp(-bce)
+                        bce = ((1.0 - p_t) ** preset.focal_gamma) * bce
+                    w = torch.where(y_b > 0.5, torch.full_like(y_b, preset.pos_weight), torch.ones_like(y_b))
+                    loss = (bce * w).mean()
+
+                    if use_bf16 or device.type != "cuda":
+                        loss.backward()
+                        torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+                        opt.step()
+                    else:
+                        scaler.scale(loss).backward()
+                        scaler.unscale_(opt)
+                        torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+                        scaler.step(opt)
+                        scaler.update()
+                    sched.step()
+
+                    ep_loss_t += loss.detach()
+                    n_steps += 1
+                del chunk_g
+
+        # Fast per-epoch validation on cached val subset
+        va_sub_sc = _score_cached_chunk(model, val_sub, device, batch_evs=preset.batch_evs)
+        v_pos = va_sub_sc[val_sub_y == 1]
+        v_neg = va_sub_sc[val_sub_y == 0]
+        thr999 = float(np.quantile(v_pos, 0.001))
+        tnr999 = float(np.mean(v_neg < thr999))
+        thr995 = float(np.quantile(v_pos, 0.005))
+        tnr995 = float(np.mean(v_neg < thr995))
+
+        if tnr999 > best_tnr999:
+            best_tnr999 = tnr999
+            best_ep = ep
+            best_state = {k: v.cpu().clone() for k, v in model.state_dict().items()}
+
+        ep_loss = float(ep_loss_t.item()) / max(n_steps, 1)
+        print(
+            f"  [matcher {preset.name} ep {ep:2d}/{preset.epochs}] ({time.perf_counter()-t_ep:5.1f}s) | "
+            f"loss={ep_loss:.5f} | val_sub TNR@99.5%={100*tnr995:5.2f}% | "
+            f"TNR@99.9%={100*tnr999:5.2f}% | best={100*best_tnr999:5.2f}% (ep {best_ep})",
+            flush=True,
+        )
+
+    del val_sub, val_sub_y
     assert best_state is not None
     model.load_state_dict(best_state)
+    train_seconds = round(time.perf_counter() - t0, 1)
     torch.save(
         {
+            "matcher_type": "deepsets_station",
             "preset": asdict(preset),
             "model_kwargs": model_kwargs,
             "state_dict": best_state,
             "best_epoch": best_ep,
-            "best_val_tnr999": best_tnr999,
+            "best_val_sub_tnr999": best_tnr999,
         },
         out_ckpt,
     )
-    va_sc = predict_matcher_memmap(model, va_info["feats"], n_va, device)
-    te_sc = predict_matcher_memmap(model, te_info["feats"], n_te, device)
-    metrics = compute_metrics_val_test(va_sc, va_y, te_sc, te_y, te_m)
+
+    print(f"  [eval {preset.name}] Running full streaming inference on val & test...", flush=True)
+    va_pred = predict_matcher_streaming(
+        model, prop_model, val_h5, device,
+        chunk_events=chunk_events, batch_evs=preset.batch_evs, compute_topk=compute_topk, split_name="val",
+    )
+    te_pred = predict_matcher_streaming(
+        model, prop_model, test_h5, device,
+        chunk_events=chunk_events, batch_evs=preset.batch_evs, compute_topk=compute_topk, split_name="test",
+    )
+    metrics = compute_metrics_val_test(
+        va_pred["scores"], va_pred["target"], te_pred["scores"], te_pred["target"], te_pred["matched"]
+    )
+    metrics["matcher_type"] = "deepsets_station"
     metrics["preset"] = asdict(preset)
+    metrics["model_kwargs"] = model_kwargs
     metrics["params"] = n_params
     metrics["best_epoch"] = best_ep
-    metrics["train_seconds"] = round(time.perf_counter() - t0, 1)
+    metrics["train_seconds"] = train_seconds
+
+    wp995 = metrics["working_points"]["99.5"]
     wp999 = metrics["working_points"]["99.9"]
+    wp9995 = metrics["working_points"]["99.95"]
     wp9999 = metrics["working_points"]["99.99"]
     print(
-        f"  [matcher {preset.name:20s}] ({metrics['train_seconds']:5.1f}s) | "
-        f"AUROC={metrics['auroc']:.5f} | TNR@99.9%={100*wp999['test_tnr']:6.2f}% "
-        f"(TPR={100*wp999['test_tpr']:.3f}%) | TNR@99.99%={100*wp9999['test_tnr']:6.2f}%",
+        f"  [DONE {preset.name}] ({train_seconds:5.1f}s) | AUROC={metrics['auroc']:.5f} | "
+        f"TNR@99.5%={100*wp995['test_tnr']:5.2f}% | "
+        f"TNR@99.9%={100*wp999['test_tnr']:5.2f}% (TPR={100*wp999['test_tpr']:.3f}%) | "
+        f"TNR@99.95%={100*wp9995['test_tnr']:5.2f}% | TNR@99.99%={100*wp9999['test_tnr']:5.2f}%",
         flush=True,
     )
-    return metrics, va_sc, te_sc
+    return metrics, va_pred, te_pred
 
 
 def write_csr_predictions(
@@ -869,7 +1122,7 @@ def write_csr_predictions(
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--run-name", required=True, help="Unique run name (e.g. resmlp_224x4_lr2e3)")
+    ap.add_argument("--run-name", required=True, help="Unique run name (e.g. prop-oracle-match-arb-mlp-64)")
     ap.add_argument("--data-dir", type=Path, required=True, help="Directory with train.h5, val.h5, test.h5 (Flat CSR)")
     ap.add_argument("--out-model-dir", type=Path, required=True, help="Stage 04 output root for this run")
     ap.add_argument("--out-pred-dir", type=Path, default=None, help="Stage 05 output root (if set, saves val/test scores)")
@@ -893,14 +1146,16 @@ def main() -> int:
     ap.add_argument("--w-err", type=float, default=1.5)
     ap.add_argument("--resume-prop", type=Path, default=None, help="Skip Stage 1 and load existing propagator.pt")
     ap.add_argument("--prop-only", action="store_true", help="Train & evaluate Stage 1 Propagator only (skip Stage 2/05/07)")
-    ap.add_argument("--oracle-prop", action="store_true", help="Skip Stage 1 and extract Stage 2 features from CMSSW true prop_*")
+    ap.add_argument("--oracle-prop", action="store_true", help="Skip Stage 1 and use CMSSW true prop_* for Stage 2")
 
-    # Stage 2 Matcher HPs
+    # Stage 2 DeepSets Matcher HPs
     ap.add_argument("--matcher-config", type=Path, default=None, help="YAML file containing `matchers:` preset list")
     ap.add_argument("--matcher-presets", nargs="+", default=None, help="Subset of preset names")
+    ap.add_argument("--matcher-chunk-events", type=int, default=2000, help="Events per streaming GPU chunk in Stage 2")
+    ap.add_argument("--matcher-val-events", type=int, default=4000, help="Val events cached for per-epoch selection")
     ap.add_argument("--matcher-epochs-scale", type=float, default=1.0, help="Multiply preset epochs (e.g. 0.25 for smoke test)")
     ap.add_argument("--also-export", nargs="*", default=[], help="Extra matcher names to export to Stage 05/07 alongside winners")
-    ap.add_argument("--export-topk", action="store_true", help="Also export Top-K ONNX and Stage 05 predictions")
+    ap.add_argument("--export-topk", action="store_true", help="Also evaluate and export Top-K baseline")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args()
@@ -972,44 +1227,22 @@ def main() -> int:
         )
         return 0
 
-    # --- Stage 2: Extract memmap features once ---
-    cache_dir = args.scratch_dir / args.run_name
-    print(f"\n=== Stage 2 Feature Extraction -> {cache_dir} ===", flush=True)
-    tr_info = extract_split_features_memmap(prop_model, train_h5, cache_dir, "train", device)
-    va_info = extract_split_features_memmap(prop_model, val_h5, cache_dir, "val", device)
-    te_info = extract_split_features_memmap(prop_model, test_h5, cache_dir, "test", device)
-
-    va_y = np.array(np.memmap(va_info["target"], dtype=np.uint8, mode="r", shape=(va_info["n_tracks"],)))
-    te_y = np.array(np.memmap(te_info["target"], dtype=np.uint8, mode="r", shape=(te_info["n_tracks"],)))
-    te_m = np.array(np.memmap(te_info["matched"], dtype=np.int8, mode="r", shape=(te_info["n_tracks"],)))
-    va_off = np.load(va_info["offsets"])
-    te_off = np.load(te_info["offsets"])
-
-    # Matcher 0: Top-K baseline
-    va_tk = np.array(np.memmap(va_info["topk"], dtype=np.float32, mode="r", shape=(va_info["n_tracks"],)))
-    te_tk = np.array(np.memmap(te_info["topk"], dtype=np.float32, mode="r", shape=(te_info["n_tracks"],)))
-    topk_metrics = compute_metrics_val_test(va_tk, va_y, te_tk, te_y, te_m)
-    print(
-        f"  [matcher topk_2d             ] | AUROC={topk_metrics['auroc']:.5f} | "
-        f"TNR@99.9%={100*topk_metrics['working_points']['99.9']['test_tnr']:6.2f}% | "
-        f"TNR@99.99%={100*topk_metrics['working_points']['99.99']['test_tnr']:6.2f}%",
-        flush=True,
-    )
-
-    # Matcher 1: CompetitionMLP HP sweep
+    # --- Stage 2: DeepSets Arbitration Matcher(s) ---
     if args.matcher_config is not None:
         import yaml
         raw_cfg = yaml.safe_load(args.matcher_config.read_text()) or {}
         presets = [
             MatcherPreset(
                 name=str(m["name"]),
+                k_cand=int(m.get("k_cand", m["hidden_dim"])),
+                emb_dim=int(m.get("emb_dim", m["hidden_dim"])),
                 hidden_dim=int(m["hidden_dim"]),
-                num_layers=int(m["num_layers"]),
                 dropout=float(m.get("dropout", 0.0)),
-                pos_weight=float(m["pos_weight"]),
-                focal_gamma=float(m["focal_gamma"]),
-                lr=float(m["lr"]),
-                epochs=int(m["epochs"]),
+                pos_weight=float(m.get("pos_weight", 50.0)),
+                focal_gamma=float(m.get("focal_gamma", 2.0)),
+                lr=float(m.get("lr", 2.0e-3)),
+                epochs=int(m.get("epochs", 8)),
+                batch_evs=int(m.get("batch_evs", 32)),
                 weight_decay=float(m.get("weight_decay", 1e-4)),
             )
             for m in raw_cfg["matchers"]
@@ -1019,18 +1252,20 @@ def main() -> int:
     if args.matcher_presets:
         wanted = set(args.matcher_presets)
         presets = [p for p in presets if p.name in wanted]
+    if not presets:
+        raise SystemExit("No Stage 2 matcher presets selected.")
     if args.matcher_epochs_scale != 1.0:
         presets = [
             MatcherPreset(
-                p.name, p.hidden_dim, p.num_layers, p.dropout,
+                p.name, p.k_cand, p.emb_dim, p.hidden_dim, p.dropout,
                 p.pos_weight, p.focal_gamma, p.lr,
                 max(1, int(round(p.epochs * args.matcher_epochs_scale))),
-                p.weight_decay,
+                p.batch_evs, p.weight_decay,
             )
             for p in presets
         ]
 
-    matcher_results: dict[str, dict] = {"topk_2d": topk_metrics}
+    matcher_results: dict[str, dict] = {}
     best_name: str | None = None
     best_tnr999 = -1.0
     best_scores: tuple[np.ndarray, np.ndarray] | None = None
@@ -1039,11 +1274,31 @@ def main() -> int:
     best_tail_scores: tuple[np.ndarray, np.ndarray] | None = None
     extra_wanted = set(args.also_export or [])
     extra_scores: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+    va_off: np.ndarray | None = None
+    te_off: np.ndarray | None = None
+    topk_bundle: tuple[np.ndarray, np.ndarray, dict] | None = None
 
-    for p in presets:
+    for pi, p in enumerate(presets):
         m_ckpt = args.out_model_dir / f"matcher_{p.name}.pt"
-        m_metrics, va_sc, te_sc = train_one_matcher(p, tr_info, va_info, te_info, m_ckpt, device, seed=args.seed)
+        want_tk = args.export_topk and (pi == 0)
+        m_metrics, va_pred, te_pred = train_one_matcher(
+            p, prop_model, train_h5, val_h5, test_h5, m_ckpt, device,
+            chunk_events=args.matcher_chunk_events,
+            val_subset_events=args.matcher_val_events,
+            compute_topk=want_tk,
+            seed=args.seed,
+        )
+        va_off, te_off = va_pred["offsets"], te_pred["offsets"]
+        va_sc, te_sc = va_pred["scores"], te_pred["scores"]
         matcher_results[p.name] = m_metrics
+
+        if want_tk:
+            tk_metrics = compute_metrics_val_test(
+                va_pred["topk"], va_pred["target"], te_pred["topk"], te_pred["target"], te_pred["matched"]
+            )
+            matcher_results["topk_2d"] = tk_metrics
+            topk_bundle = (va_pred["topk"], te_pred["topk"], tk_metrics)
+
         if p.name in extra_wanted:
             extra_scores[p.name] = (va_sc, te_sc)
         t999 = m_metrics["working_points"]["99.9"]["test_tnr"]
@@ -1057,7 +1312,9 @@ def main() -> int:
             best_tail_name = p.name
             best_tail_scores = (va_sc, te_sc)
 
-    # --- Stage 05 predictions + Stage 07 ONNX export for winners (+ extras / Top-K if requested) ---
+    assert va_off is not None and te_off is not None
+
+    # --- Stage 05 predictions + Stage 07 ONNX export ---
     exports: dict[str, dict] = {}
     to_export: list[tuple[str, Path | None, tuple[np.ndarray, np.ndarray], dict]] = []
     seen_export: set[str] = set()
@@ -1071,8 +1328,8 @@ def main() -> int:
         if ename not in seen_export and ename in extra_scores:
             to_export.append((ename, args.out_model_dir / f"matcher_{ename}.pt", extra_scores[ename], matcher_results[ename]))
             seen_export.add(ename)
-    if args.export_topk:
-        to_export.append(("topk2d", None, (va_tk, te_tk), topk_metrics))
+    if topk_bundle is not None:
+        to_export.append(("topk2d", None, (topk_bundle[0], topk_bundle[1]), topk_bundle[2]))
 
     for m_name, m_ckpt, (va_sc, te_sc), m_res in to_export:
         tag = args.run_name if args.run_name.endswith(f"-match-{m_name}") else f"{args.run_name}-match-{m_name}"
@@ -1087,7 +1344,7 @@ def main() -> int:
             wp_payload = {
                 "model_tag": tag,
                 "working_points": [
-                    m_res["working_points"][k] for k in ("95", "99", "99.9", "99.99")
+                    m_res["working_points"][k] for k in ("95", "99", "99.5", "99.9", "99.95", "99.99")
                 ],
             }
             (odir / "working_points.json").write_text(json.dumps(wp_payload, indent=2) + "\n")

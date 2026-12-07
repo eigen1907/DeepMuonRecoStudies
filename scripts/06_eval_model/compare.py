@@ -217,12 +217,14 @@ def plot_roc_comparison(
         loc="lower left",
         bbox_to_anchor=(0.02, 0.025),
         frameon=False,
+        alignment="center",
         fontsize=15.5,
         title=full_title,
         title_fontsize=17,
         handlelength=1.8,
     )
-    leg._legend_box.align = "left"
+    leg._legend_box.align = "center"
+    leg.get_title().set_multialignment("center")
     _apply_cms_label(ax, cms_label, com)
 
     out_file = save_figure(fig, output / "roc_comparison.png")
@@ -303,12 +305,14 @@ def plot_rejection_vs_pt(
         loc=m_loc,
         bbox_to_anchor=m_anchor,
         frameon=False,
+        alignment="center",
         fontsize=15.5,
         title=full_title,
         title_fontsize=16.5,
         handlelength=2.0,
     )
-    leg_models._legend_box.align = "left"
+    leg_models._legend_box.align = "center"
+    leg_models.get_title().set_multialignment("center")
     ax.add_artist(leg_models)
 
     leg_wps = ax.legend(
@@ -316,12 +320,14 @@ def plot_rejection_vs_pt(
         loc=w_loc,
         bbox_to_anchor=w_anchor,
         frameon=False,
+        alignment="center",
         fontsize=15.5,
         title=r"Working Point, $\varepsilon_{\mathrm{S}}$",
         title_fontsize=16.5,
         handlelength=2.1,
     )
     leg_wps._legend_box.align = "center"
+    leg_wps.get_title().set_multialignment("center")
 
     _apply_cms_label(ax, cms_label, com)
 

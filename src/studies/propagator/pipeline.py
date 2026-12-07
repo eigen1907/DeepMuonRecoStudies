@@ -597,7 +597,7 @@ def _build_matcher_chunk_tensors(
             be = min(bs + prop_batch, n_c)
             trk_b = ocyl7_g[bs:be]
             if prop_model is not None:
-                pout = prop_model(trk_b)
+                pout = prop_model(trk_b, include_cartesian=compute_topk)
             else:
                 gs, ge = t_s + bs, t_s + be
                 pout = build_oracle_prop_outputs(

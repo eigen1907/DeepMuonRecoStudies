@@ -126,7 +126,7 @@ echo "Running cmsRun $(basename "$BENCH_CFG") ($CMSSW_VER, mode=$MODE, events=$E
   "mode=$MODE" "inputFiles=file:$LOCAL_RAW" "maxEvents=$EVENTS" \
   "threshold=$THRESHOLD" "modelPath=$MODEL_ARG" "useOuterState=$USE_OUTER_STATE" "${EXTRA_ARGS[@]}" > run.log 2>&1
 
-grep -E "MuonIdONNX inference:|DeepMuonReco selection:" run.log || true
+grep -aE "MuonIdONNX inference:|DeepMuonReco selection:" run.log || true
 
 python3 - "$MODE" "$EVENTS" <<'PY'
 import json, sys

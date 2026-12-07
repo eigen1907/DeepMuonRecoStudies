@@ -218,13 +218,14 @@ def _plot_count_comparison(
         loc=loc,
         bbox_to_anchor=anchor,
         frameon=False,
-        alignment="left",
+        alignment="center",
         fontsize=15.0,
         title=full_title,
         title_fontsize=16.5,
         handlelength=1.8,
     )
-    leg._legend_box.align = "left"
+    leg._legend_box.align = "center"
+    leg.get_title().set_multialignment("center")
     _apply_cms_label(ax, cms_label, com)
 
     save_figure(fig, out_file)

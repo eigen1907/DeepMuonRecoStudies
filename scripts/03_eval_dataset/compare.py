@@ -44,7 +44,7 @@ SERIES_COLORS = (
 
 # (count_key, filename, x_axis_label, subtitle, discrete_bins)
 COUNT_SPECS: tuple[tuple[str, str, str, str, tuple[int, float, float] | None], ...] = (
-    ("tracks", "tracks.png", "Number of Good Tracks", "Tracker Tracks", None),
+    ("tracks", "tracks.png", "Number of Good Tracks", "Good Tracks", None),
     ("tracker_muons", "tracker_muons.png", "Number of Tracker Muons", "Tracker Muons", None),
     ("matched_muons", "matched_muons.png", "Number of Matched Muons", "Truth-Matched Muons", (3, -0.5, 2.5)),
     ("segments", "segments.png", "Number of Segments", "All Muon Segments (DT + CSC + GEM)", None),
@@ -194,7 +194,6 @@ def _plot_count_comparison(
 
         mean_v = float(np.mean(vals))
         lbl = f"{item['label']} ($\\langle N \\rangle = {mean_v:.1f}$)"
-        ax.stairs(frac, edges, fill=True, color=color, alpha=0.14, zorder=2)
         ax.stairs(frac, edges, color=color, lw=2.5, label=lbl, zorder=4)
         ax.errorbar(
             centers, frac, yerr=err, fmt="none", ecolor=color, elinewidth=1.2, capsize=0, alpha=0.85, zorder=3
@@ -219,12 +218,13 @@ def _plot_count_comparison(
         loc=loc,
         bbox_to_anchor=anchor,
         frameon=False,
+        alignment="left",
         fontsize=15.0,
         title=full_title,
         title_fontsize=16.5,
         handlelength=1.8,
     )
-    leg._legend_box.align = "left" if loc == "upper left" else "right"
+    leg._legend_box.align = "left"
     _apply_cms_label(ax, cms_label, com)
 
     save_figure(fig, out_file)

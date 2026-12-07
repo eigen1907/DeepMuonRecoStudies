@@ -3,8 +3,11 @@
 
 Single-model layout under 06_eval_model/<dataset>/<model>/ (all single-panel 10x8 CMS style, no titles):
   ├── prop_metrics.json
-  ├── 01_residuals/                    (exact 10 unified cylindrical variables)
+  ├── 01_residuals/                    (10 cylindrical residuals + d_3D & CMS Delta R)
   │   ├── reach.png                  (p_reach score dist: CMSSW valid=1 vs valid=0)
+  │   ├── pos_dist.png               (3D position error d_3D [cm])
+  │   ├── delta_r_pos.png            (CMS position angular distance Delta R(eta, phi))
+  │   ├── delta_r_dir.png            (CMS direction angular distance Delta R_dir(eta, phi))
   │   ├── pos_r.png                  (Endcap radial residual Delta r [cm])
   │   ├── pos_phi.png                (Bending residual r*Delta phi [cm])
   │   ├── pos_z.png                  (Barrel longitudinal residual Delta z [cm])
@@ -91,6 +94,12 @@ RES_SPECS: list[tuple[str, str, str, tuple[float, float]]] = [
 ]
 
 
+# Non-negative distance / CMS Delta R magnitude histograms (0..hi, right-aligned legend, med/p68/p95)
+MAG_SPECS: list[tuple[str, str, str, tuple[float, float]]] = [
+    ("pos_dist", r"3D Position Error $d_{3\mathrm{D}}$ [cm]", "pos_dist.png", (0.0, 10.0)),
+    ("delta_r_pos", r"Position $\Delta R(\eta, \phi)$", "delta_r_pos.png", (0.0, 0.04)),
+    ("delta_r_dir", r"Direction $\Delta R_{\mathrm{dir}}(\eta, \phi)$", "delta_r_dir.png", (0.0, 0.08)),
+]
 def _save_cms(ax, path: Path, com: float, cms_label: str, data: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     hep.cms.label(cms_label, ax=ax, data=data, com=com, fontsize=24)
@@ -164,8 +173,8 @@ def evaluate_single_propagator(
 
     rng = np.random.default_rng(42)
 
-    res_mu: dict[str, list[np.ndarray]] = {k: [] for k, _, _, _ in RES_SPECS}
-    res_all: dict[str, list[np.ndarray]] = {k: [] for k, _, _, _ in RES_SPECS}
+    res_mu: dict[str, list[np.ndarray]] = {k: [] for k, _, _, _ in (*RES_SPECS, *MAG_SPECS)}
+    res_all: dict[str, list[np.ndarray]] = {k: [] for k, _, _, _ in (*RES_SPECS, *MAG_SPECS)}
     reach_valid_all: list[np.ndarray] = []
     reach_invalid_all: list[np.ndarray] = []
 
@@ -292,12 +301,25 @@ def evaluate_single_propagator(
             }
 
             p_norm = torch.sqrt(ppx_t * ppx_t + ppy_t * ppy_t + ppz_t * ppz_t + 1e-8)
-            cos_ang = (
-                pred_g["dir_x"] * (ppx_t / p_norm)
-                + pred_g["dir_y"] * (ppy_t / p_norm)
-                + pred_g["dir_z"] * (ppz_t / p_norm)
-            ).clamp(-1.0, 1.0)
+            dir_xt, dir_yt, dir_zt = ppx_t / p_norm, ppy_t / p_norm, ppz_t / p_norm
+            cos_ang = (pred_g["dir_x"] * dir_xt + pred_g["dir_y"] * dir_yt + pred_g["dir_z"] * dir_zt).clamp(-1.0, 1.0)
             ang_mrad = (torch.acos(cos_ang) * 1000.0).cpu().numpy()
+
+            # CMS Delta R(eta, phi) for position and direction
+            eta_pos_p = torch.asinh(pred_g["z"] / pred_g["r"].clamp(min=1e-4))
+            eta_pos_t = torch.asinh(tgt_g["z"] / tgt_g["r"].clamp(min=1e-4))
+            delta_r_pos_np = torch.sqrt((eta_pos_p - eta_pos_t) ** 2 + dphi_res ** 2 + 1e-12).cpu().numpy()
+
+            pt_dir_p = torch.sqrt(pred_g["dir_x"] ** 2 + pred_g["dir_y"] ** 2 + 1e-8)
+            pt_dir_t = torch.sqrt(dir_xt ** 2 + dir_yt ** 2 + 1e-8)
+            eta_dir_p = torch.asinh(pred_g["dir_z"] / pt_dir_p)
+            eta_dir_t = torch.asinh(dir_zt / pt_dir_t)
+            dphi_dir = wrap_angle_safe(torch.atan2(pred_g["dir_y"], pred_g["dir_x"]) - torch.atan2(dir_yt, dir_xt))
+            delta_r_dir_np = torch.sqrt((eta_dir_p - eta_dir_t) ** 2 + dphi_dir ** 2 + 1e-12).cpu().numpy()
+
+            res_map["pos_dist"] = dist_3d
+            res_map["delta_r_pos"] = delta_r_pos_np
+            res_map["delta_r_dir"] = delta_r_dir_np
 
             p_reach_np = pred_g["p_reach"].cpu().numpy()
             valid_np = raw_np["prop_valid"]
@@ -515,6 +537,15 @@ def evaluate_single_propagator(
             "abs_p99": round(float(np.quantile(np.abs(a), 0.99)), 5) if len(a) else None,
         }
 
+    for k, _, _, _ in MAG_SPECS:
+        a = res_mu_c[k]
+        residual_summary[k] = {
+            "median": round(float(np.median(a)), 5) if len(a) else None,
+            "p68": round(float(np.quantile(a, 0.68)), 5) if len(a) else None,
+            "p95": round(float(np.quantile(a, 0.95)), 5) if len(a) else None,
+            "p99": round(float(np.quantile(a, 0.99)), 5) if len(a) else None,
+        }
+
     per_station = {}
     for s, name in enumerate(SURFACE_NAMES):
         dm, bm, nm, am = dist_st_c[s], bend_st_c[s], nonb_st_c[s], ang_st_c[s]
@@ -547,6 +578,8 @@ def evaluate_single_propagator(
         "topk_2d": topk_stats,
         "residuals_truth_mu": residual_summary,
         "overlay_hists": {
+            "pos_dist": _hist_payload(res_mu_c["pos_dist"], 0.0, 10.0, 80),
+            "delta_r_pos": _hist_payload(res_mu_c["delta_r_pos"], 0.0, 0.04, 80),
             "pos_phi": _hist_payload(res_mu_c["pos_phi"], -5.0, 5.0, 80),
             "pos_r": _hist_payload(res_mu_c["pos_r"], -6.0, 6.0, 80),
             "pos_z": _hist_payload(res_mu_c["pos_z"], -6.0, 6.0, 80),
@@ -648,6 +681,39 @@ def plot_single_propagator(
         ax.set_ylabel("Normalized")
         ax.grid(alpha=0.15)
         ax.legend(loc="upper left", frameon=False, fontsize=15, title=f"{sample_label}  ({run_label})", title_fontsize=15)
+        _save_cms(ax, res_dir / fname, com, cms_label)
+
+    # 11..13. Non-negative magnitude histograms: 3D distance [cm] + CMS Delta R(eta, phi)
+    for k, xlabel, fname, (lo, hi) in MAG_SPECS:
+        fig, ax = plt.subplots(figsize=(10, 8))
+        bins = np.linspace(lo, hi, 81)
+        a_all, a_mu = arr["res_all"][k], arr["res_mu"][k]
+        ymax = 1e-2
+        ymin = 1e-4
+        if len(a_all):
+            h_all, _ = np.histogram(a_all, bins=bins, range=(lo, hi), density=True)
+            if h_all.max() > 0:
+                ymax = max(ymax, float(h_all.max()))
+                pos_vals = h_all[h_all > 0]
+                ymin = min(ymin, float(pos_vals.min()) * 0.5)
+            ax.stairs(h_all, bins, fill=True, color=CMS_GRAY, alpha=0.28, edgecolor="0.45", lw=1.4,
+                      label=f"All tracks (med = {np.median(a_all):.3g}, p95 = {np.quantile(a_all, 0.95):.3g})")
+        if len(a_mu):
+            h_mu, _ = np.histogram(a_mu, bins=bins, range=(lo, hi), density=True)
+            if h_mu.max() > 0:
+                ymax = max(ymax, float(h_mu.max()))
+            ax.stairs(
+                h_mu, bins, color=CMS_RED, lw=2.5,
+                label=(rf"Truth $\mu$ (med = {np.median(a_mu):.3g}, "
+                       rf"p68 = {np.quantile(a_mu, 0.68):.3g}, p95 = {np.quantile(a_mu, 0.95):.3g})"),
+            )
+        ax.set_yscale("log")
+        ax.set_xlim(lo, hi)
+        ax.set_ylim(max(ymin, ymax * 1e-4), ymax * 45.0)
+        ax.set_xlabel(xlabel)
+        ax.set_ylabel("Normalized")
+        ax.grid(alpha=0.15)
+        ax.legend(loc="upper right", frameon=False, fontsize=15, title=f"{sample_label}  ({run_label})", title_fontsize=15)
         _save_cms(ax, res_dir / fname, com, cms_label)
 
     # =========================================================================
@@ -914,6 +980,8 @@ def plot_grid_summary(
     # 4. Individual residual overlays across grid models
     cmap_l = plt.get_cmap("tab10")
     for okey, xlabel, fname in (
+        ("pos_dist", r"3D Position Error $d_{3\mathrm{D}}$ [cm]", "overlay_pos_dist.png"),
+        ("delta_r_pos", r"Position $\Delta R(\eta, \phi)$", "overlay_delta_r.png"),
         ("pos_phi", r"Azimuthal Residual $r\,\Delta\phi$ [cm]", "overlay_pos_phi.png"),
         ("pos_r", r"Endcap Radial Residual $\Delta r$ [cm]", "overlay_pos_r.png"),
         ("pos_z", r"Barrel Longitudinal Residual $\Delta z$ [cm]", "overlay_pos_z.png"),

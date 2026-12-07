@@ -162,8 +162,6 @@ def _apply_cms_label(ax, cms_label: str, com: float | None) -> None:
 
 
 def _format_roc_label(label: str, auroc: float) -> str:
-    if label.endswith(")"):
-        return f"{label[:-1]}, AUC={auroc:.3f})"
     return f"{label} (AUC={auroc:.3f})"
 
 

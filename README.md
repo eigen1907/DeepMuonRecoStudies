@@ -31,7 +31,8 @@ HL-LHC(Phase-2, 200 PU) 및 Run-3 환경에서 **CMS `MuonIdProducer` (`muons1st
       │
 [05_predict]     val/test 전체 트랙 추론 점수 생성            ──▶  score HDF5 (05_predict/<dataset>/<model>/)
       │
-[06_eval_model]  val WP 캘리브레이션 + test 공식 CMS 플롯    ──▶  metrics.json + 20장 CMS 플롯
+[06_eval_model]      val WP 캘리브레이션 + test 분류기 CMS 플롯  ──▶  metrics.json + 20장 CMS 플롯
+[06_eval_prop_model] 단독 Surrogate Propagator 물리 회귀 검증    ──▶  prop_metrics.json + 잔차/그리드 플롯
       │
 [07_export_onnx] 단일 패스 ONNX 변환 + PyTorch/ORT 검증      ──▶  model.onnx + onnx_meta.json
       │
@@ -76,7 +77,8 @@ scripts/                        번호순 01~08 단일 진입점
 ├── 03_eval_dataset/            [3] 데이터셋 물리 분포 검증 (plot.py, run.sh)
 ├── 04_train/                   [4] 모델 학습 (local/, condor/)
 ├── 05_predict/                 [5] val/test 추론 점수 생성 (predict.py, run.sh)
-├── 06_eval_model/              [6] 분류기 평가(plot.py), Propagator 단독·그리드 평가(plot_prop.py), 통합 Pareto(plot_summary.py)
+├── 06_eval_model/              [6] 분류기/E2E 평가(plot.py), 통합 Pareto(plot_summary.py)
+├── 06_eval_prop_model/         [6p] 단독 Propagator 물리 평가·그리드 요약(plot.py)
 ├── 07_export_onnx/             [7] ONNX 변환·검증 (export.py — muonly/propagator 자동 분기)
 └── 08_eval_cmssw/              [8] CMSSW base/onnx 점검(check_cmssw.sh) 및 CPU/GPU 벤치마크 (run.sh, condor/submit.py)
 output/ -> EOS                  모든 산출물 (01~08 1:1 매핑, 데이터 2단계 / 모델 3단계)
@@ -118,6 +120,8 @@ python3 scripts/06_eval_model/plot.py --model output/04_model/phase2-mc/<run> --
 # 또는 사전 계산된 Stage 05 점수 디렉터리 직접 평가:
 python3 scripts/06_eval_model/plot.py --pred-dir output/05_predict/phase2-mc/<model> \
   --dataset phase2-mc --output output/06_eval_model/phase2-mc/<model>
+# 단독 Propagator 물리 검증 및 그리드 요약:
+python3 scripts/06_eval_prop_model/plot.py --dataset phase2-mc --grid
 
 # [07] ONNX 변환 (muonly / propagator 자동 인식)
 python3 scripts/07_export_onnx/export.py --model output/04_model/phase2-mc/<run>

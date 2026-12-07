@@ -23,7 +23,7 @@ ENV_DIR="$SCRATCH/env"
 DATA_DIR="$SCRATCH/data"
 LOCAL_OUT="$SCRATCH/out"
 CACHE_DIR="$SCRATCH/cache"
-mkdir -p "$ENV_DIR" "$DATA_DIR" "$LOCAL_OUT/04_model" "$LOCAL_OUT/05_predict" "$LOCAL_OUT/06_eval_model" "$LOCAL_OUT/07_onnx" "$CACHE_DIR"
+mkdir -p "$ENV_DIR" "$DATA_DIR" "$LOCAL_OUT/04_model" "$LOCAL_OUT/05_predict" "$LOCAL_OUT/06_eval_model" "$LOCAL_OUT/06_eval_prop_model" "$LOCAL_OUT/07_onnx" "$CACHE_DIR"
 
 eos_stage() {
   local src="$1" dst="$2" url="" t0 t1 dt sz
@@ -56,7 +56,7 @@ done
 cleanup_and_sync() {
   local rc=$?
   echo "=== Syncing Stage 04/05/06/07 outputs to EOS [rc=$rc] ==="
-  for stage in 04_model 05_predict 06_eval_model 07_onnx; do
+  for stage in 04_model 05_predict 06_eval_model 06_eval_prop_model 07_onnx; do
     if [[ -d "$LOCAL_OUT/$stage" ]] && [[ -n "$(ls -A "$LOCAL_OUT/$stage" 2>/dev/null || true)" ]]; then
       local dst="$DMR_EOS_OUT_ROOT/$stage/$SWEEP_GROUP"
       mkdir -p "$dst"
@@ -99,13 +99,13 @@ done
 
 if [[ "$found_preds" -eq 0 && -f "$LOCAL_OUT/04_model/$RUN_NAME/propagator.pt" ]]; then
   echo "=== Running Stage 06 standalone Propagator physics plots ==="
-  "$PYTHON" "$DMR_STUDIES_DIR/scripts/06_eval_model/plot_prop.py" \
+  "$PYTHON" "$DMR_STUDIES_DIR/scripts/06_eval_prop_model/plot.py" \
     --dataset "$DATASET_TAG" \
     --prop-ckpt "$LOCAL_OUT/04_model/$RUN_NAME/propagator.pt" \
     --run-name "$RUN_NAME" \
     --h5 "$DATA_DIR/test.h5" \
     --max-events 5000 \
-    --output "$LOCAL_OUT/06_eval_model/$RUN_NAME"
+    --output "$LOCAL_OUT/06_eval_prop_model/$RUN_NAME"
 fi
 
 echo "=== DONE $RUN_NAME ==="

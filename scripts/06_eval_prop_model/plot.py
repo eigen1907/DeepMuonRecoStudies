@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """CMS-style single-panel physics evaluation plots for standalone Neural Propagators and 3x3 grids.
 
-Single-model layout under 06_eval_model/<dataset>/<model>/ (all single-panel 10x8 CMS style, no titles):
+Single-model layout under 06_eval_prop_model/<dataset>/<model>/ (all single-panel 10x8 CMS style, no titles):
   ├── prop_metrics.json
   ├── 01_residuals/                    (10 cylindrical residuals + d_3D & CMS Delta R)
   │   ├── reach.png                  (p_reach score dist: CMSSW valid=1 vs valid=0)
@@ -23,7 +23,7 @@ Single-model layout under 06_eval_model/<dataset>/<model>/ (all single-panel 10x
       ├── err_vs_pt.png              (pT median / p90 / p95 / p99 curves)
       └── event_xy.png / event_zr.png (Real event transverse & longitudinal views)
 
-Grid summary layout under 06_eval_model/<dataset>/prop_grid_summary/:
+Grid summary layout under 06_eval_prop_model/<dataset>/prop_grid_summary/:
   ├── prop_grid_summary.json
   ├── pareto_error.png / pareto_topk.png
   ├── heatmap_med_cm.png / heatmap_p95_cm.png / heatmap_cpu_ms.png
@@ -1054,15 +1054,15 @@ def main() -> int:
     if args.prop_ckpt is not None:
         h5_local = stage_h5_to_local(h5_src, args.local_cache)
         rname = args.run_name or args.prop_ckpt.parent.name
-        out_dir = args.output or (STAGE_DIRS["06_eval_model"] / args.dataset / rname)
+        out_dir = args.output or (STAGE_DIRS["06_eval_prop_model"] / args.dataset / rname)
         metrics, arr = evaluate_single_propagator(args.prop_ckpt, h5_local, max_events=args.max_events, device=device)
         plot_single_propagator(metrics, arr, out_dir, rname, com=com, sample_label=sample_label, cms_label=args.cms_label)
         return 0
 
     if args.grid:
         model_root = STAGE_DIRS["04_model"] / args.dataset
-        eval_root = STAGE_DIRS["06_eval_model"] / args.dataset
-        ckpts = sorted(model_root.glob("prop-resmlp-*/propagator.pt"))
+        eval_root = STAGE_DIRS["06_eval_prop_model"] / args.dataset
+        ckpts = sorted(p for p in model_root.glob("prop-resmlp-*/propagator.pt") if "-match-" not in p.parent.name)
         if not ckpts:
             raise SystemExit(f"No propagator.pt found under {model_root}/prop-resmlp-*/")
         h5_local: Path | None = None

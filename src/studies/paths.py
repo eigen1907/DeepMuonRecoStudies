@@ -24,6 +24,7 @@ STAGE_DIRS = {
     "04_model": OUTPUT / "04_model",
     "05_predict": OUTPUT / "05_predict",
     "06_eval_model": OUTPUT / "06_eval_model",
+    "06_eval_prop_model": OUTPUT / "06_eval_prop_model",
     "07_onnx": OUTPUT / "07_onnx",
     "08_eval_cmssw": OUTPUT / "08_eval_cmssw",
 }

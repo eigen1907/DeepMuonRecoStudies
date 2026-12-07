@@ -55,6 +55,27 @@ if [[ -z "$threshold" ]]; then
     --working-point "$run_key" --dataset "$eval_dataset" --model-path "$model_path")
 fi
 
+use_outer_state="${USE_OUTER_STATE:-}"
+if [[ -z "$use_outer_state" ]]; then
+  use_outer_state=$(python3 - "$model_path" "$run_key" <<'PY'
+import json, sys
+from pathlib import Path
+mpath, rk = Path(sys.argv[1]), sys.argv[2]
+meta_p = mpath.with_name("onnx_meta.json")
+if meta_p.is_file():
+    d = json.loads(meta_p.read_text())
+    ts = str(d.get("track_state", "")).lower()
+    if ts in ("outer", "inner"):
+        print(1 if ts == "outer" else 0)
+        sys.exit(0)
+    if d.get("arch") or d.get("matcher") == "deepsets_station":
+        print(1)
+        sys.exit(0)
+print(1 if "/prop-" in f"/{rk}" else 0)
+PY
+  )
+fi
+
 case "$mode" in
   baseline|cpu_nonfilter|cpu_filter|gpu_nonfilter|gpu_filter) modes=("$mode") ;;
   all) modes=(baseline cpu_nonfilter cpu_filter gpu_nonfilter gpu_filter) ;;
@@ -103,10 +124,10 @@ for run_mode in "${modes[@]}"; do
   printf '%s\n' "mode=$run_mode" "input=$input" "maxEvents=$events" \
     "threshold=$threshold" "backend=$backend" > "$output/settings.txt"
   if [[ "$run_mode" != baseline ]]; then
-    printf 'modelSHA256=%s\n' "$(sha256sum "$model_path" | cut -d ' ' -f 1)" >> "$output/settings.txt"
+    printf 'modelSHA256=%s\nuseOuterState=%s\n' "$(sha256sum "$model_path" | cut -d ' ' -f 1)" "$use_outer_state" >> "$output/settings.txt"
   fi
   rm -f "$output/resources.json"
-  printf 'Running %s (%s events, threshold=%s)...\n' "$run_mode" "$events" "$threshold"
+  printf 'Running %s (%s events, threshold=%s, useOuterState=%s)...\n' "$run_mode" "$events" "$threshold" "$use_outer_state"
   (
     export SCRAM_ARCH=el9_amd64_gcc12
     source /cvmfs/cms.cern.ch/cmsset_default.sh
@@ -115,7 +136,7 @@ for run_mode in "${modes[@]}"; do
     cd "$output"
     if ! /usr/bin/time -v -o time.txt cmsRun "$bench_cfg" \
       "mode=$run_mode" "inputFiles=$input" "maxEvents=$events" \
-      "threshold=$threshold" "modelPath=$model_path" "${extra_cfg_args[@]}" > run.log 2>&1; then
+      "threshold=$threshold" "modelPath=$model_path" "useOuterState=$use_outer_state" "${extra_cfg_args[@]}" > run.log 2>&1; then
       tail -n 30 run.log >&2
       echo "Full log: $output/run.log" >&2
       exit 1

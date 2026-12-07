@@ -39,7 +39,9 @@ def main() -> None:
         com = float(ds_cfg.get("com_energy", 14.0))
         is_data = bool(ds_cfg.get("is_data", False))
     try:
-        plot_benchmark_suite(input_dir, output_dir, cms_label=args.cms_label, com=com, is_data=is_data)
+        plot_benchmark_suite(
+            input_dir, output_dir, cms_label=args.cms_label, com=com, is_data=is_data,
+        )
     except (OSError, ValueError, KeyError, TypeError) as error:
         parser.error(str(error))
 

@@ -11,7 +11,8 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from matplotlib.patches import Patch
+from matplotlib.colors import to_rgba
+from matplotlib.patches import Ellipse, Patch
 from matplotlib.ticker import MaxNLocator
 import mplhep as hep
 import numpy as np
@@ -30,6 +31,10 @@ EVENT_REPORT = re.compile(
 TIMING_LINE = re.compile(
     r"FastReport\s+(\S+) ms\s+(\S+) ms\s+[+-]?\d+ kB\s+[+-]?\d+ kB\s+(.+?)\s*$"
 )
+EVENT_TRACKS = re.compile(
+    r"MuonIdONNX event:\s+run=(\d+)\s+lumi=(\d+)\s+event=(\d+)\s+"
+    r"totalTracks=(\d+)\s+evaluatedTracks=(\d+)(?:\s+outerStateTracks=(\d+))?"
+)
 GROUPS = {
     "Tracking": ("#55aaff", ("RecoTracker", "RecoLocalTracker", "RecoPixelVertexing", "TrackingTools")),
     "Calorimetry": ("#f49a38", ("RecoLocalCalo", "RecoHGCal", "RecoEcal")),
@@ -46,7 +51,7 @@ GROUPS = {
 def read_timing(path: Path, mode: str) -> dict:
     """Pair each FwkReport event ID with its following single-stream timer block."""
     events, pending, current = {}, None, None
-    for line in path.read_text().splitlines():
+    for line in path.read_text(errors="replace").splitlines():
         report = EVENT_REPORT.search(line)
         if report:
             ordinal, run, event, lumi, stream = map(int, report.groups())
@@ -78,6 +83,21 @@ def read_timing(path: Path, mode: str) -> dict:
     if pending is not None or current is not None or not events:
         raise ValueError(f"{mode}: incomplete or missing native event reports")
     return events
+
+
+def read_event_tracks(path: Path) -> tuple[dict[tuple[int, int, int], int], dict[tuple[int, int, int], int]]:
+    """Parse per-event (totalTracks, evaluatedTracks) logged by MuonIdONNXProducer."""
+    total_tracks: dict[tuple[int, int, int], int] = {}
+    eval_tracks: dict[tuple[int, int, int], int] = {}
+    if not path.is_file():
+        return total_tracks, eval_tracks
+    for line in path.read_text(errors="replace").splitlines():
+        match = EVENT_TRACKS.search(line)
+        if match:
+            key = (int(match[1]), int(match[2]), int(match[3]))
+            total_tracks[key] = int(match[4])
+            eval_tracks[key] = int(match[5])
+    return total_tracks, eval_tracks
 
 
 def read_runs(directory: Path) -> tuple[dict, float]:
@@ -124,6 +144,7 @@ def read_runs(directory: Path) -> tuple[dict, float]:
         )
         if abs(reported - processing) > 0.051 * completed:
             raise ValueError(f"{mode}: native and JSON event totals disagree")
+        total_trks, eval_trks = read_event_tracks(folder / "run.log")
         runs[mode] = {
             "modules": summary["modules"],
             "event_ms": {key: row["total"] for key, row in events.items()},
@@ -132,6 +153,8 @@ def read_runs(directory: Path) -> tuple[dict, float]:
             "chain_ms": {
                 key: row["muons1stStep"] + row.get("muonIdONNX", 0.0) for key, row in events.items()
             },
+            "total_tracks": total_trks,
+            "eval_tracks": eval_trks,
         }
     for name in ("input", "maxEvents"):
         values = {setting.get(name) for setting in settings.values()}
@@ -147,6 +170,25 @@ def read_runs(directory: Path) -> tuple[dict, float]:
     keys = set(runs["baseline"]["event_ms"])
     if any(set(run["event_ms"]) != keys for run in runs.values()):
         raise ValueError("Event identities differ between cases")
+    # Share per-event track counts from any ONNX log (identical input events) onto baseline/other modes.
+    shared_tot: dict[tuple[int, int, int], int] = {}
+    shared_eval: dict[tuple[int, int, int], int] = {}
+    for candidate_mode in (*onnx_modes, "cpu_nonfilter", "gpu_nonfilter"):
+        if candidate_mode in runs and keys.issubset(runs[candidate_mode]["eval_tracks"]):
+            shared_tot = runs[candidate_mode]["total_tracks"]
+            shared_eval = runs[candidate_mode]["eval_tracks"]
+            break
+        cand_log = directory / candidate_mode / "run.log"
+        if cand_log.is_file():
+            ct, ce = read_event_tracks(cand_log)
+            if keys.issubset(ce):
+                shared_tot, shared_eval = ct, ce
+                break
+    if shared_eval:
+        for run in runs.values():
+            if not keys.issubset(run["eval_tracks"]):
+                run["total_tracks"] = {k: shared_tot[k] for k in keys}
+                run["eval_tracks"] = {k: shared_eval[k] for k in keys}
     threshold = float(settings["cpu_filter"]["threshold"])
     if not np.isfinite(threshold) or not 0 <= threshold <= 1:
         raise ValueError("The threshold must be a probability between 0 and 1")
@@ -318,11 +360,201 @@ def sunburst_plot(runs: dict, threshold: float, output: Path, cms_label: str = "
     _save(ax, output, "timing_sunburst", cms_label, com=com, is_data=is_data)
 
 
-def plot_benchmark_suite(input_dir: Path, output_dir: Path, cms_label: str = "Private Work", com: float = 14, is_data: bool = False) -> None:
+def _cov_ellipse_params(x: np.ndarray, y: np.ndarray, confidence: float = 0.95) -> tuple[float, float, float, float, float, float, float] | None:
+    """Return (mx, my, width, height, angle_deg, rx_bound, ry_bound) for a robust 2D confidence ellipse.
+
+    Trims extreme single-event OS/cold-start timing outliers (> 99.5th percentile in y when N >= 50)
+    before fitting the covariance ellipse so a stray jitter spike cannot distort the contour.
+    """
+    if len(x) < 3 or np.std(x) <= 0 or np.std(y) <= 0:
+        return None
+    if len(x) >= 50:
+        y_cap = float(np.percentile(y, 99.5))
+        keep = y <= y_cap
+        if int(np.count_nonzero(keep)) >= 10:
+            x, y = x[keep], y[keep]
+    cov = np.cov(x, y)
+    if not np.all(np.isfinite(cov)):
+        return None
+    vals, vecs = np.linalg.eigh(cov)
+    vals = np.maximum(vals, 0.0)
+    chi2_val = float(-2.0 * np.log(1.0 - confidence))
+    a = float(np.sqrt(chi2_val * vals[1]))
+    b = float(np.sqrt(chi2_val * vals[0]))
+    theta = float(np.arctan2(vecs[1, 1], vecs[0, 1]))
+    rx = float(np.hypot(a * np.cos(theta), b * np.sin(theta)))
+    ry = float(np.hypot(a * np.sin(theta), b * np.cos(theta)))
+    return float(np.mean(x)), float(np.mean(y)), 2.0 * a, 2.0 * b, float(np.degrees(theta)), rx, ry
+
+
+def _add_scatter_with_ellipse(
+    ax,
+    x: np.ndarray,
+    y: np.ndarray,
+    *,
+    dot_color: str,
+    fill_color: str,
+    edge_color: str,
+    label: str | None = None,
+    confidence: float = 0.95,
+    zorder_base: int = 2,
+) -> tuple[float, float, float, float]:
+    """Draw scatter points + shaded 2D covariance confidence ellipse; return robust (xmin, xmax, ymin, ymax)."""
+    if len(x) >= 50:
+        xmin, xmax = float(np.percentile(x, 0.5)), float(np.percentile(x, 99.5))
+        ymin, ymax = float(np.percentile(y, 0.5)), float(np.percentile(y, 99.5))
+    else:
+        xmin, xmax = float(np.min(x)), float(np.max(x))
+        ymin, ymax = float(np.min(y)), float(np.max(y))
+    params = _cov_ellipse_params(x, y, confidence=confidence)
+    if params is not None:
+        mx, my, w, h, ang, rx, ry = params
+        ax.add_patch(
+            Ellipse(
+                (mx, my), width=w, height=h, angle=ang,
+                facecolor=to_rgba(fill_color, 0.26), edgecolor="none", zorder=zorder_base,
+            )
+        )
+        ax.add_patch(
+            Ellipse(
+                (mx, my), width=w, height=h, angle=ang,
+                facecolor="none", edgecolor=edge_color, lw=3.0, zorder=zorder_base + 2,
+            )
+        )
+        xmin, xmax = min(xmin, mx - rx), max(xmax, mx + rx)
+        ymin, ymax = min(ymin, my - ry), max(ymax, my + ry)
+    ax.scatter(
+        x, y, s=24, color=dot_color, edgecolors="none", alpha=0.85,
+        label=label, zorder=zorder_base + 1,
+    )
+    return xmin, xmax, ymin, ymax
+
+
+def _plot_time_vs_count(
+    runs: dict,
+    threshold: float,
+    output: Path,
+    *,
+    track_key: str,
+    xlabel: str,
+    prefix: str,
+    cms_label: str = "Private Work",
+    com: float = 14,
+    is_data: bool = False,
+) -> None:
+    """Plot per-event Time Usage [ms] vs a track-multiplicity key with 95% confidence ellipses."""
+    keys = sorted(runs["baseline"]["muon_ms"])
+    if not keys or not all(k in runs["baseline"].get(track_key, {}) for k in keys):
+        return
+
+    x_base = np.array([runs["baseline"][track_key][k] for k in keys], dtype=float)
+    y_base = np.array([runs["baseline"]["muon_ms"][k] for k in keys], dtype=float)
+
+    # 1. Baseline-only Time Usage vs Track Count (matches reference CMS style)
+    _, ax = plt.subplots(figsize=(10, 8))
+    xmin, xmax, ymin, ymax = _add_scatter_with_ellipse(
+        ax, x_base, y_base,
+        dot_color="#648eff", fill_color="#d88ec4", edge_color="#6e145b",
+        confidence=0.95, zorder_base=2,
+    )
+    dx = max(xmax - xmin, 1.0)
+    dy = max(ymax - ymin, 1.0)
+    ax.set(
+        xlim=(max(0.0, xmin - 0.10 * dx), xmax + 0.12 * dx),
+        ylim=(max(0.0, ymin - 0.10 * dy), ymax + 0.14 * dy),
+        xlabel=xlabel,
+        ylabel="Time Usage [ms]",
+    )
+    ax.grid(True, alpha=0.45, ls="--", zorder=0)
+    _save(ax, output, f"{prefix}_baseline", cms_label, com=com, is_data=is_data)
+
+    # 2. Baseline vs Filtered (MuonIdProducer + ONNX) overlay comparison
+    _, ax = plt.subplots(figsize=(10, 8))
+    b_mean = float(np.mean(y_base))
+    bounds = [
+        _add_scatter_with_ellipse(
+            ax, x_base, y_base,
+            dot_color="#648eff", fill_color="#d88ec4", edge_color="#6e145b",
+            label=f"MuonIdProducer ({b_mean:.1f} ms)",
+            confidence=0.95, zorder_base=2,
+        )
+    ]
+    styles = (
+        ("cpu_filter", "CPU", "#f49a38", "#f6be7a", "#b84a00"),
+        ("gpu_filter", "GPU", "#2ca089", "#7ed4c2", "#0d5c4d"),
+    )
+    for mode, tag, dcol, fcol, ecol in styles:
+        if mode not in runs:
+            continue
+        y_f = np.array([runs[mode]["chain_ms"][k] for k in keys], dtype=float)
+        f_mean = float(np.mean(y_f))
+        speedup = b_mean / f_mean if f_mean > 0 else float("nan")
+        bounds.append(
+            _add_scatter_with_ellipse(
+                ax, x_base, y_f,
+                dot_color=dcol, fill_color=fcol, edge_color=ecol,
+                label=f"MuonIdProducer + ONNX {tag} ({f_mean:.1f} ms, {speedup:.2f}x)",
+                confidence=0.95, zorder_base=6,
+            )
+        )
+    xmin = min(b[0] for b in bounds)
+    xmax = max(b[1] for b in bounds)
+    ymin = min(b[2] for b in bounds)
+    ymax = max(b[3] for b in bounds)
+    dx = max(xmax - xmin, 1.0)
+    dy = max(ymax - ymin, 1.0)
+    ax.set(
+        xlim=(max(0.0, xmin - 0.10 * dx), xmax + 0.12 * dx),
+        ylim=(max(0.0, ymin - 0.06 * dy), ymax + 0.34 * dy),
+        xlabel=xlabel,
+        ylabel="Time Usage [ms]",
+    )
+    ax.legend(
+        loc="upper left", fontsize=16, markerscale=1.6, frameon=True, framealpha=0.9,
+        title=f"Events: {len(keys):,} | 95% conf. ellipse | {working_point_label(threshold)}",
+        title_fontsize=13,
+    )
+    ax.grid(True, alpha=0.45, ls="--", zorder=0)
+    _save(ax, output, prefix, cms_label, com=com, is_data=is_data)
+
+
+def time_vs_ntracks_plot(
+    runs: dict,
+    threshold: float,
+    output: Path,
+    cms_label: str = "Private Work",
+    com: float = 14,
+    is_data: bool = False,
+) -> None:
+    """Plot Time Usage [ms] vs both Number of Tracks (total) and Number of Good Tracks."""
+    keys = sorted(runs["baseline"]["muon_ms"])
+    if not keys or not all(k in runs["baseline"].get("eval_tracks", {}) for k in keys):
+        print("Skipping time_vs_ntracks plots: no per-event MuonIdONNX track logs found.")
+        return
+    _plot_time_vs_count(
+        runs, threshold, output,
+        track_key="total_tracks", xlabel="Number of Tracks", prefix="time_vs_ntracks",
+        cms_label=cms_label, com=com, is_data=is_data,
+    )
+    _plot_time_vs_count(
+        runs, threshold, output,
+        track_key="eval_tracks", xlabel="Number of Good Tracks", prefix="time_vs_ngoodtracks",
+        cms_label=cms_label, com=com, is_data=is_data,
+    )
+
+
+def plot_benchmark_suite(
+    input_dir: Path,
+    output_dir: Path,
+    cms_label: str = "Private Work",
+    com: float = 14,
+    is_data: bool = False,
+) -> None:
     runs, threshold = read_runs(input_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     timing_plot(runs, threshold, output_dir, cms_label=cms_label, com=com, is_data=is_data)
     distribution_plot(runs, threshold, output_dir, cms_label=cms_label, com=com, is_data=is_data)
     sunburst_plot(runs, threshold, output_dir, cms_label=cms_label, com=com, is_data=is_data)
+    time_vs_ntracks_plot(runs, threshold, output_dir, cms_label=cms_label, com=com, is_data=is_data)
     for obsolete in ("onnx_timing.png", "muon_retention_pt.png"):
         (output_dir / obsolete).unlink(missing_ok=True)

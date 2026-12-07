@@ -75,11 +75,32 @@ if [[ "$MODE" == "baseline" ]]; then
   BACKEND=none
 fi
 
+USE_OUTER_STATE="${DMR_USE_OUTER_STATE:-}"
+if [[ -z "$USE_OUTER_STATE" ]]; then
+  USE_OUTER_STATE=$(python3 - "$MODEL_PATH" "$RUN_KEY" <<'PY'
+import json, sys
+from pathlib import Path
+mpath, rk = Path(sys.argv[1]), sys.argv[2]
+meta_p = mpath.with_name("onnx_meta.json")
+if meta_p.is_file():
+    d = json.loads(meta_p.read_text())
+    ts = str(d.get("track_state", "")).lower()
+    if ts in ("outer", "inner"):
+        print(1 if ts == "outer" else 0)
+        sys.exit(0)
+    if d.get("arch") or d.get("matcher") == "deepsets_station":
+        print(1)
+        sys.exit(0)
+print(1 if "/prop-" in f"/{rk}" else 0)
+PY
+  )
+fi
+
 printf '%s\n' "mode=$MODE" "input=file:$RAW_INPUT" "maxEvents=$EVENTS" \
   "threshold=$THRESHOLD" "backend=$BACKEND" > "$LOCAL_RUN/settings.txt"
 if [[ "$MODE" != "baseline" ]]; then
   cp "$MODEL_PATH" "$SCRATCH/model.onnx"
-  printf 'modelSHA256=%s\n' "$(sha256sum "$SCRATCH/model.onnx" | cut -d ' ' -f 1)" >> "$LOCAL_RUN/settings.txt"
+  printf 'modelSHA256=%s\nuseOuterState=%s\n' "$(sha256sum "$SCRATCH/model.onnx" | cut -d ' ' -f 1)" "$USE_OUTER_STATE" >> "$LOCAL_RUN/settings.txt"
   MODEL_ARG="$SCRATCH/model.onnx"
 else
   MODEL_ARG="$MODEL_PATH"
@@ -100,10 +121,12 @@ else
   BENCH_CFG="$DMR_STUDIES_DIR/scripts/08_eval_cmssw/benchmark_cfg.py"
   EXTRA_ARGS=()
 fi
-echo "Running cmsRun $(basename "$BENCH_CFG") ($CMSSW_VER, mode=$MODE, events=$EVENTS, threshold=$THRESHOLD)..."
+echo "Running cmsRun $(basename "$BENCH_CFG") ($CMSSW_VER, mode=$MODE, events=$EVENTS, threshold=$THRESHOLD, useOuterState=$USE_OUTER_STATE)..."
 /usr/bin/time -v -o time.txt cmsRun "$BENCH_CFG" \
   "mode=$MODE" "inputFiles=file:$LOCAL_RAW" "maxEvents=$EVENTS" \
-  "threshold=$THRESHOLD" "modelPath=$MODEL_ARG" "${EXTRA_ARGS[@]}" > run.log 2>&1
+  "threshold=$THRESHOLD" "modelPath=$MODEL_ARG" "useOuterState=$USE_OUTER_STATE" "${EXTRA_ARGS[@]}" > run.log 2>&1
+
+grep -E "MuonIdONNX inference:|DeepMuonReco selection:" run.log || true
 
 python3 - "$MODE" "$EVENTS" <<'PY'
 import json, sys

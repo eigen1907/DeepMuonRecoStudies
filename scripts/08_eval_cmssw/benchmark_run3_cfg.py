@@ -15,6 +15,7 @@ for name, default, kind, description in (
     ("threshold", 0.5, VarParsing.varType.float, "Probability cut"),
     ("modelPath", str(Path(__file__).resolve().parents[2] / "output/07_onnx/run3-mc/lca/model.onnx"),
      VarParsing.varType.string, "ONNX model path"),
+    ("useOuterState", 0, VarParsing.varType.int, "1 to feed outer track state (Propagator models), 0 for inner state"),
     ("isData", 0, VarParsing.varType.int, "1 for Run-3 Data (AOD), 0 for Run-3 MC (RECO)"),
     ("globalTag", "", VarParsing.varType.string, "Optional GlobalTag override"),
     ("validationOutput", "", VarParsing.varType.string, "Optional EDM validation file"),
@@ -90,6 +91,7 @@ if is_data:
             backend="cuda" if options.mode.startswith("gpu_") else "cpu",
             applyFilter=options.mode.endswith("_filter"),
             threshold=options.threshold,
+            useOuterState=bool(options.useOuterState),
         )
     process.recoProducts = cms.OutputModule(
         "AsciiOutputModule",
@@ -132,6 +134,7 @@ else:
             backend="cuda" if options.mode.startswith("gpu_") else "cpu",
             applyFilter=options.mode.endswith("_filter"),
             threshold=options.threshold,
+            useOuterState=bool(options.useOuterState),
         )
 
     process.muonId_step = cms.Path(process.muonIdProducerTask)

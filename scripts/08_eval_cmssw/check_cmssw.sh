@@ -41,12 +41,14 @@ for rel in "${releases[@]}"; do
 
   if [[ "$do_build" -eq 1 ]]; then
     echo "=== Building RecoMuon/MuonIdentification in $onnx_area ==="
-    export SCRAM_ARCH="$arch"
-    set +u
-    source /cvmfs/cms.cern.ch/cmsset_default.sh
-    cd "$onnx_area/src"
-    eval "$(scram runtime -sh)"
-    set -u
-    scram b -j 8
+    (
+      export SCRAM_ARCH="$arch"
+      set +u
+      source /cvmfs/cms.cern.ch/cmsset_default.sh
+      cd "$onnx_area/src"
+      eval "$(scram runtime -sh)"
+      set -u
+      scram b -j 8
+    )
   fi
 done

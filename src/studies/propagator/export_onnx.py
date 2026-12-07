@@ -210,6 +210,7 @@ def export_and_verify(
     sha256 = hashlib.sha256(output_path.read_bytes()).hexdigest()
     meta = {
         "arch": arch,
+        "track_state": "outer",
         "matcher": "deepsets_station" if matcher is not None else "topk_2d",
         "matcher_kwargs": eff_m_kwargs if matcher is not None else {},
         "onnx_file": str(output_path),

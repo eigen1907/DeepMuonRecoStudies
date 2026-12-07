@@ -14,6 +14,7 @@ for name, default, kind, description in (
     ("threshold", 0.38735, VarParsing.varType.float, "Probability cut"),
     ("modelPath", str(Path(__file__).resolve().parents[2] / "output/07_onnx/phase2-mc/lca/model.onnx"),
      VarParsing.varType.string, "ONNX model path"),
+    ("useOuterState", 0, VarParsing.varType.int, "1 to feed outer track state (Propagator models), 0 for inner state"),
     ("validationOutput", "", VarParsing.varType.string, "Optional EDM validation file"),
 ):
     options.register(name, default, VarParsing.multiplicity.singleton, kind, description)
@@ -64,6 +65,7 @@ if options.mode != "baseline":
         process, str(Path(options.modelPath).resolve()),
         backend="cuda" if options.mode.startswith("gpu_") else "cpu",
         applyFilter=options.mode.endswith("_filter"), threshold=options.threshold,
+        useOuterState=bool(options.useOuterState),
     )
 
 # Task producers run only when their products are requested. Demand the same

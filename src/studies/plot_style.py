@@ -110,3 +110,46 @@ def color_scale(ax, image, label, ticks=None):
                 transform=ax.transAxes, fontsize=plt.rcParams["ytick.labelsize"])
     ax.text(1.20, 0.5, label, rotation=90, va="center",
             transform=ax.transAxes, fontsize=plt.rcParams["axes.labelsize"])
+
+
+def format_cms_llabel(cms_label: str = "Private Work", *, data: bool = False, phase2: bool = False) -> str:
+    """Resolve italic CMS left label ('Phase 2 Simulation Private Work' for Phase 2 MC)."""
+    if cms_label.startswith(("Phase 2", "Simulation")):
+        return cms_label
+    if data:
+        return cms_label
+    if phase2:
+        return f"Phase 2 Simulation {cms_label}".strip()
+    return f"Simulation {cms_label}".strip()
+
+
+def apply_cms_label(
+    ax,
+    cms_label: str = "Private Work",
+    *,
+    data: bool = False,
+    phase2: bool = False,
+    com: float | None = None,
+    rlabel: str | None = None,
+    fontsize: int | None = None,
+) -> None:
+    """Apply standardized CMS label with automatic sizing so 'Phase 2 Simulation' never clips."""
+    import mplhep as hep
+
+    llabel = format_cms_llabel(cms_label, data=data, phase2=phase2)
+    is_long = llabel.startswith("Phase 2")
+    w_in = float(ax.figure.get_size_inches()[0])
+    if fontsize is None:
+        if w_in <= 8.5:
+            fontsize = 18 if is_long else 20
+        else:
+            fontsize = 21 if is_long else 24
+    elif is_long:
+        cap = 18 if w_in <= 8.5 else (20 if rlabel == "" else 21)
+        fontsize = min(fontsize, cap)
+    kwargs: dict = {"llabel": llabel, "ax": ax, "fontsize": fontsize}
+    if rlabel is not None:
+        kwargs["rlabel"] = rlabel
+    elif com is not None:
+        kwargs["com"] = com
+    hep.cms.label(**kwargs)

@@ -30,7 +30,7 @@ from studies.config import load_yaml_config
 from studies.eval_dataset import PRIMITIVES, read_sample
 from studies.h5_io import stage_h5_to_local
 from studies.paths import CONFIGS, STAGE_DIRS
-from studies.plot_style import new_figure, save_figure
+from studies.plot_style import apply_cms_label, format_cms_llabel, new_figure, save_figure
 
 plt.style.use(hep.style.CMS)
 
@@ -42,17 +42,17 @@ SERIES_COLORS = (
     "#e43d42",  # crimson
 )
 
-# (count_key, filename, x_axis_label, subtitle, discrete_bins)
-COUNT_SPECS: tuple[tuple[str, str, str, str, tuple[int, float, float] | None], ...] = (
-    ("tracks", "tracks.png", "Number of Good Tracks", "Good Tracks", None),
-    ("tracker_muons", "tracker_muons.png", "Number of Tracker Muons", "Tracker Muons", None),
-    ("matched_muons", "matched_muons.png", "Number of Matched Muons", "Truth-Matched Muons", (3, -0.5, 2.5)),
-    ("segments", "segments.png", "Number of Segments", "All Muon Segments (DT + CSC + GEM)", None),
-    ("dt", "dt_segments.png", "Number of DT Segments", "DT Segments", None),
-    ("csc", "csc_segments.png", "Number of CSC Segments", "CSC Segments", None),
-    ("gem_seg", "gem_segments.png", "Number of GEM Segments", "GEM (ME0) Segments", None),
-    ("hits", "hits.png", "Number of Hits", "Muon Hits (RPC + GEM)", None),
-    ("primitives", "primitives.png", "Number of Muon Primitives", "All Muon Detector Primitives", None),
+# (count_key, filename, x_axis_label, discrete_bins)
+COUNT_SPECS: tuple[tuple[str, str, str, tuple[int, float, float] | None], ...] = (
+    ("tracks", "tracks.png", "Number of Good Tracks", None),
+    ("tracker_muons", "tracker_muons.png", "Number of Tracker Muons", None),
+    ("matched_muons", "matched_muons.png", "Number of Matched Muons", (3, -0.5, 2.5)),
+    ("segments", "segments.png", "Number of Segments", None),
+    ("dt", "dt_segments.png", "Number of DT Segments", None),
+    ("csc", "csc_segments.png", "Number of CSC Segments", None),
+    ("gem_seg", "gem_segments.png", "Number of GEM Segments", None),
+    ("hits", "hits.png", "Number of Hits", None),
+    ("primitives", "primitives.png", "Number of Muon Primitives", None),
 )
 
 
@@ -145,9 +145,9 @@ def _integer_bin_edges(arrays: list[np.ndarray], target_bins: int = 45) -> np.nd
 
 def _apply_cms_label(ax, cms_label: str, com: float | None) -> None:
     if com is None:
-        hep.cms.label(cms_label, ax=ax, data=False, rlabel="", fontsize=20)
+        apply_cms_label(ax, cms_label, data=False, rlabel="", fontsize=20)
     else:
-        hep.cms.label(cms_label, ax=ax, data=False, com=com, fontsize=20)
+        apply_cms_label(ax, cms_label, data=False, com=com, fontsize=20)
 
 
 def _plot_count_comparison(
@@ -156,7 +156,6 @@ def _plot_count_comparison(
     out_file: Path,
     *,
     xlabel: str,
-    subtitle: str,
     title: str,
     discrete_bins: tuple[int, float, float] | None,
     cms_label: str,
@@ -213,14 +212,13 @@ def _plot_count_comparison(
     # Pick upper-right vs upper-left automatically to sit in the lower-occupancy half
     loc = "upper left" if right_peak > left_peak * 1.15 else "upper right"
     anchor = (0.03, 0.97) if loc == "upper left" else (0.97, 0.97)
-    full_title = f"{title}\n{subtitle}" if subtitle else title
     leg = ax.legend(
         loc=loc,
         bbox_to_anchor=anchor,
         frameon=False,
         alignment="center",
         fontsize=15.0,
-        title=full_title,
+        title=title,
         title_fontsize=16.5,
         handlelength=1.8,
     )
@@ -278,17 +276,18 @@ def main() -> int:
     out_dir = args.output or (STAGE_DIRS["03_eval_dataset"] / "compare" / (args.name or default_name))
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    all_phase2 = all(ds.startswith("phase2") for ds in args.datasets)
+    resolved_cms = format_cms_llabel(args.cms_label, data=False, phase2=all_phase2)
     summary: dict[str, dict] = {}
-    for key, fname, xlabel, subtitle, disc in COUNT_SPECS:
+    for key, fname, xlabel, disc in COUNT_SPECS:
         _plot_count_comparison(
             entries,
             key,
             out_dir / fname,
             xlabel=xlabel,
-            subtitle=subtitle,
             title=args.title,
             discrete_bins=disc,
-            cms_label=args.cms_label,
+            cms_label=resolved_cms,
             com=com,
         )
         row = {}

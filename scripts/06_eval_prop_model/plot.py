@@ -56,7 +56,7 @@ import torch
 from studies.config import load_config
 from studies.h5_io import stage_h5_to_local
 from studies.paths import STAGE_DIRS
-from studies.plot_style import new_figure, save_figure
+from studies.plot_style import apply_cms_label, format_cms_llabel, new_figure, save_figure
 from studies.propagator.matchers import compute_pair_geometry, score_topk_matcher
 from studies.propagator.models import build_propagator
 from studies.propagator.physics import (
@@ -102,8 +102,7 @@ MAG_SPECS: list[tuple[str, str, str, tuple[float, float]]] = [
     ("delta_r_dir", r"Direction $\Delta R_{\mathrm{dir}}(\eta, \phi)$", "delta_r_dir.png", (0.0, 0.08)),
 ]
 def _save_cms(ax, path: Path, com: float, cms_label: str, data: bool = False) -> None:
-    fs = 20 if ax.figure.get_size_inches()[0] <= 8.5 else 24
-    hep.cms.label(cms_label, ax=ax, data=data, com=com, fontsize=fs)
+    apply_cms_label(ax, cms_label, data=data, com=com)
     save_figure(ax.figure, path)
 
 
@@ -1048,6 +1047,7 @@ def main() -> int:
     cfg = load_config(dataset=args.dataset)
     com = float(cfg.get("DMR_COM_ENERGY", "14.0"))
     sample_label = cfg.get("DMR_SAMPLE_LABEL", r"$\mu^+\mu^- + 200\,\mathrm{PU}$")
+    cms_label = format_cms_llabel(args.cms_label, data=False, phase2=args.dataset.startswith("phase2"))
     h5_src = (args.h5 or (STAGE_DIRS["02_dataset"] / args.dataset / "test.h5")).resolve()
     device = torch.device(args.device)
 
@@ -1056,7 +1056,7 @@ def main() -> int:
         rname = args.run_name or args.prop_ckpt.parent.name
         out_dir = args.output or (STAGE_DIRS["06_eval_prop_model"] / args.dataset / rname)
         metrics, arr = evaluate_single_propagator(args.prop_ckpt, h5_local, max_events=args.max_events, device=device)
-        plot_single_propagator(metrics, arr, out_dir, rname, com=com, sample_label=sample_label, cms_label=args.cms_label)
+        plot_single_propagator(metrics, arr, out_dir, rname, com=com, sample_label=sample_label, cms_label=cms_label)
         return 0
 
     if args.grid:
@@ -1079,10 +1079,10 @@ def main() -> int:
                     h5_local = stage_h5_to_local(h5_src, args.local_cache)
                 print(f"Evaluating {rname} ({ckpt})...", flush=True)
                 metrics, arr = evaluate_single_propagator(ckpt, h5_local, max_events=args.max_events, device=device)
-                plot_single_propagator(metrics, arr, m_out, rname, com=com, sample_label=sample_label, cms_label=args.cms_label)
+                plot_single_propagator(metrics, arr, m_out, rname, com=com, sample_label=sample_label, cms_label=cms_label)
                 records[rname] = metrics
         grid_out = args.output or (eval_root / "prop_grid_summary")
-        plot_grid_summary(records, grid_out, com=com, cms_label=args.cms_label)
+        plot_grid_summary(records, grid_out, com=com, cms_label=cms_label)
         return 0
 
     ap.error("Specify either --prop-ckpt PATH or --grid.")

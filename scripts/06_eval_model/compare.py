@@ -32,7 +32,7 @@ from studies.config import load_yaml_config
 from studies.eval_model import binomial_rate, calibrate_working_points
 from studies.h5_io import iter_scored_chunks, stage_h5_to_local
 from studies.paths import CONFIGS, STAGE_DIRS, stage_run_dir
-from studies.plot_style import new_figure, save_figure
+from studies.plot_style import apply_cms_label, format_cms_llabel, new_figure, save_figure
 
 plt.style.use(hep.style.CMS)
 
@@ -157,9 +157,9 @@ def _evaluate_run(
 
 def _apply_cms_label(ax, cms_label: str, com: float | None) -> None:
     if com is None:
-        hep.cms.label(cms_label, ax=ax, data=False, rlabel="", fontsize=20)
+        apply_cms_label(ax, cms_label, data=False, rlabel="", fontsize=20)
     else:
-        hep.cms.label(cms_label, ax=ax, data=False, com=com, fontsize=20)
+        apply_cms_label(ax, cms_label, data=False, com=com, fontsize=20)
 
 
 def _format_roc_label(label: str, auroc: float) -> str:
@@ -390,10 +390,13 @@ def main() -> int:
     out_dir = args.output or (STAGE_DIRS["06_eval_model"] / "compare" / (args.name or default_name))
     out_dir.mkdir(parents=True, exist_ok=True)
 
+    all_phase2 = all(item["dataset"].startswith("phase2") for item in entries)
+    resolved_cms = format_cms_llabel(args.cms_label, data=False, phase2=all_phase2)
+
     plot_roc_comparison(
         entries,
         out_dir,
-        cms_label=args.cms_label,
+        cms_label=resolved_cms,
         com=com,
         legend_title=args.roc_title,
         model_name=args.model_name,
@@ -403,7 +406,7 @@ def main() -> int:
     plot_rejection_vs_pt(
         entries,
         out_dir,
-        cms_label=args.cms_label,
+        cms_label=resolved_cms,
         com=com,
         legend_title=args.pt_title,
         model_name=args.model_name,

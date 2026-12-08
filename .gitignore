@@ -6,6 +6,7 @@
 .condor_logs/
 logs/
 x509up*
+docs/slides/
 
 # Large analysis files
 *.root

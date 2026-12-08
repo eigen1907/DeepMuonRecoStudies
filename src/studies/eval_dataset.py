@@ -13,7 +13,7 @@ import matplotlib.pyplot as plt
 import mplhep as hep
 import numpy as np
 
-from studies.plot_style import color_scale, new_figure, save_figure
+from studies.plot_style import apply_cms_label, color_scale, new_figure, save_figure
 
 
 plt.style.use(hep.style.CMS)
@@ -220,7 +220,7 @@ def save_hist(output: Path, items, xlabel: str, title: str, com: float, data: bo
                label=f"{label}\n<N>: {np.mean(values):.1f}", color=color)
     ax.set(xlim=(bins[1], bins[2]), ylim=(0, None), xlabel=xlabel, ylabel="Normalized")
     ax.legend(title=title)
-    hep.cms.label(cms_label, ax=ax, data=data, com=com, fontsize=24)
+    apply_cms_label(ax, cms_label, data=data, com=com)
     save_figure(fig, output)
     print(output)
 
@@ -240,7 +240,7 @@ def save_map(output: Path, counts: np.ndarray, com: float, kind: str,
         "truth_matched": "Truth-Matched Track",
     }[kind]
     ax.set(xlim=(0, 10), ylim=(-3, 3), xlabel=rf"{label} $p_T$ [GeV]", ylabel=rf"{label} $\eta$")
-    hep.cms.label(cms_label, ax=ax, data=data, com=com, fontsize=24)
+    apply_cms_label(ax, cms_label, data=data, com=com)
     color_scale(ax, image, "Normalized")
     save_figure(fig, output)
     print(output)
@@ -471,7 +471,7 @@ def plot_prop_targets(
     cms_blue, cms_red, cms_orange, cms_green, cms_gray = "#5790fc", "#e42536", "#f89c20", "#2f855a", "#9c9ca1"
 
     def _finish(ax, path: Path) -> None:
-        hep.cms.label(cms_label, ax=ax, data=data, com=com, fontsize=24)
+        apply_cms_label(ax, cms_label, data=data, com=com)
         save_figure(ax.figure, path)
 
     x = np.arange(N_SURFACES)

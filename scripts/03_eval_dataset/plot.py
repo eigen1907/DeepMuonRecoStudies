@@ -10,6 +10,7 @@ from studies.config import infer_dataset_name, load_config
 from studies.eval_dataset import plot_dataset_sample, plot_prop_targets, read_sample
 from studies.h5_io import stage_h5_to_local
 from studies.paths import DEFAULT_TEST_H5, STAGE_DIRS
+from studies.plot_style import format_cms_llabel
 
 
 def main() -> None:
@@ -45,6 +46,8 @@ def main() -> None:
     output_dir = args.output or (STAGE_DIRS["03_eval_dataset"] / tag)
     staged_h5 = stage_h5_to_local(h5_path, args.local_cache)
     is_data = cfg.get("DMR_IS_DATA", "0") == "1"
+    is_phase2 = cfg.get("DMR_SAMPLE_FAMILY", "") == "phase2" or tag.startswith("phase2")
+    cms_label = format_cms_llabel(args.cms_label, data=is_data, phase2=is_phase2)
     title = cfg.get("DMR_SAMPLE_LABEL", tag)
     com = float(cfg.get("DMR_COM_ENERGY", "14.0"))
 
@@ -58,7 +61,7 @@ def main() -> None:
             data=is_data,
             title=title,
             com=com,
-            cms_label=args.cms_label,
+            cms_label=cms_label,
         )
     plot_prop_targets(
         staged_h5,
@@ -66,7 +69,7 @@ def main() -> None:
         data=is_data,
         title=title,
         com=com,
-        cms_label=args.cms_label,
+        cms_label=cms_label,
         max_events=args.prop_max_events,
     )
 

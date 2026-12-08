@@ -21,7 +21,7 @@ import numpy as np
 from studies.config import infer_dataset_name, load_config
 from studies.h5_io import h5_num_events, is_csr_h5, iter_scored_chunks, stage_h5_to_local
 from studies.paths import CONFIGS, MODEL_REPO, ROOT, STAGE_DIRS, run_key, stage_run_dir
-from studies.plot_style import color_scale, new_figure, save_figure
+from studies.plot_style import apply_cms_label, color_scale, format_cms_llabel, new_figure, save_figure
 
 
 plt.style.use(hep.style.CMS)
@@ -187,7 +187,7 @@ def ensure_predictions(model: Path, test_h5: Path, need_val: bool = True) -> tup
 
 def _save(ax, name: str, output: Path, com: float, cms_label: str) -> None:
     output.mkdir(parents=True, exist_ok=True)
-    hep.cms.label(cms_label, ax=ax, data=False, com=com, fontsize=24)
+    apply_cms_label(ax, cms_label, data=False, com=com)
     save_figure(ax.figure, output / name)
     print(output / name)
 
@@ -361,6 +361,7 @@ def evaluate_predictions(
     phase2 = cfg.get("DMR_SAMPLE_FAMILY", "phase2") == "phase2"
     com = float(cfg.get("DMR_COM_ENERGY", "14.0"))
     sample = cfg.get("DMR_SAMPLE_LABEL", r"$\mu^+\mu^- + 200\mathrm{PU}$")
+    cms_label = format_cms_llabel(cms_label, data=False, phase2=phase2)
 
     if wp_file is not None:
         payload = json.loads(Path(wp_file).read_text())

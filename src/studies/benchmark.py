@@ -240,7 +240,6 @@ def working_point_label(threshold: float, tpr: float | None = None) -> str:
 
 
 def _save(ax, output: Path, name: str, cms_label: str, right_ax=None, com: float = 14, is_data: bool = False) -> None:
-    sunburst = name == "timing_sunburst"
     com_txt = f"({com:g} TeV)"
     is_long = cms_label.startswith("Phase 2")
     base_fs = 20 if right_ax is not None else (21 if is_long else 24)
@@ -249,7 +248,7 @@ def _save(ax, output: Path, name: str, cms_label: str, right_ax=None, com: float
         cms_label,
         data=is_data,
         com=com,
-        rlabel="" if right_ax is not None or sunburst else None,
+        rlabel="" if right_ax is not None else None,
         fontsize=base_fs,
     )
     if right_ax is not None:
@@ -257,8 +256,6 @@ def _save(ax, output: Path, name: str, cms_label: str, right_ax=None, com: float
             hep.label.lumitext(com_txt, ax=right_ax, fontsize=20)
         else:
             right_ax.set_title(com_txt, loc="right", fontsize=20)
-    if sunburst:
-        ax.figure.text(0.975, 0.92, com_txt, ha="right", va="bottom", fontsize=22 if is_long else 24)
     filename = save_figure(ax.figure, output / f"{name}.png")
     print(filename)
 
@@ -308,9 +305,7 @@ def distribution_plot(runs: dict, threshold: float, output: Path, cms_label: str
         vals = times[f"{device}_filter"]
         muon_mean = float(np.mean([run["muon_ms"][key] for key in keys]))
         onnx_mean = float(np.mean([run["onnx_ms"][key] for key in keys]))
-        tot_mean = float(vals.mean())
-        speedup = b_mean / tot_mean if tot_mean > 0 else float("nan")
-        lbl = f"MuonIdProducer + ONNX ({device})\n({muon_mean:.1f} + {onnx_mean:.1f} ms, {speedup:.2f}x)"
+        lbl = f"MuonIdProducer + ONNX ({device})\n({muon_mean:.1f} + {onnx_mean:.1f} ms)"
         curves.append((lbl, vals, dev_colors[device]))
 
     peak = 0.0
@@ -365,16 +360,47 @@ def group_modules(modules: list[dict]) -> dict[str, list[tuple[str, float]]]:
     return grouped
 
 
-def sunburst_plot(runs: dict, threshold: float, output: Path, cms_label: str = "Private Work", com: float = 14, is_data: bool = False, wp_tpr: float | None = None) -> None:
-    mode_key = "gpu_filter" if "gpu_filter" in runs else "cpu_filter"
-    run = runs[mode_key]
+def _wrap_module_label(label: str, max_chars: int = 13) -> str:
+    """Wrap camelCase CMSSW module labels into compact lines that fit cleanly inside the outer sunburst ring."""
+    tokens = re.findall(r"[A-Z]?[a-z0-9]+|[A-Z]+(?=[A-Z][a-z]|\b)", label)
+    if not tokens:
+        return label
+    lines: list[str] = []
+    cur = ""
+    for tok in tokens:
+        if cur and len(cur) + len(tok) > max_chars:
+            lines.append(cur)
+            cur = tok
+        else:
+            cur += tok
+    if cur:
+        lines.append(cur)
+    if len(lines) > 3:
+        lines = lines[:2] + ["".join(lines[2:])]
+    return "\n".join(lines)
+
+
+def _draw_single_sunburst(
+    run: dict,
+    *,
+    title: str,
+    subtitle: str,
+    out_path: Path,
+    targets: set[str],
+) -> None:
+    """Draw a clean non-CMS-style 2-ring module-time sunburst for a single benchmark mode."""
     groups = sorted(group_modules(run["modules"]).items(), key=lambda item: -sum(v for _, v in item[1]))
     totals = [sum(value for _, value in members) for _, members in groups]
     total = sum(totals)
     if not np.isfinite(total) or total <= 0:
-        raise ValueError("No valid module resources for the sunburst")
-    targets = {"muons1stStep", "muonIdONNX"}
-    leaves, values, colors = [], [], []
+        raise ValueError(f"No valid module resources for sunburst ({title})")
+
+    n_events = max(len(run["event_ms"]), 1)
+    leaves, values, colors, leaf_groups = [], [], [], []
+    target_palette = {
+        "muons1stStep": np.array(matplotlib.colors.to_rgb("#b81d24")),
+        "muonIdONNX": np.array(matplotlib.colors.to_rgb("#ff7b54")),
+    }
     for group, members in groups:
         selected = [(label, value) for label, value in members if value >= 0.03 * total or label in targets]
         selected.sort(key=lambda item: -item[1])
@@ -384,38 +410,205 @@ def sunburst_plot(runs: dict, threshold: float, output: Path, cms_label: str = "
         for index, (label, value) in enumerate(selected):
             leaves.append(label)
             values.append(value)
-            color = np.array(matplotlib.colors.to_rgb(GROUPS[group][0]))
-            colors.append(color + (1 - color) * (0.15 * (index % 3)))
-    fig, ax = new_figure("wide")
-    fig.subplots_adjust(left=0.04, right=0.68, bottom=0.14, top=0.90)
-    inner, _ = ax.pie(totals, radius=0.78, colors=[GROUPS[name][0] for name, _ in groups],
-                      startangle=90, counterclock=False, wedgeprops=dict(width=0.33, edgecolor="white"))
-    outer, _ = ax.pie(values, radius=1.1, colors=colors, startangle=90, counterclock=False,
-                      wedgeprops=dict(width=0.31, edgecolor="white"))
-    for wedge, (name, _), value in zip(inner, groups, totals):
-        if value < 0.1 * total:
+            leaf_groups.append(group)
+            if label in target_palette:
+                colors.append(target_palette[label])
+            else:
+                base = np.array(matplotlib.colors.to_rgb(GROUPS[group][0]))
+                tint = 0.38 if (group == "Muons" and label == "Other") else 0.16 * (index % 3)
+                colors.append(base + (1.0 - base) * tint)
+
+    with plt.style.context("default"):
+        plt.rcParams.update({
+            "font.family": "sans-serif",
+            "font.sans-serif": ["DejaVu Sans", "Helvetica", "Arial"],
+            "axes.facecolor": "white",
+            "figure.facecolor": "white",
+        })
+        fig, ax = new_figure("wide")
+        fig.subplots_adjust(left=0.04, right=0.64, bottom=0.09, top=0.86)
+        ax.set_aspect("equal")
+
+        inner, _ = ax.pie(
+            totals,
+            radius=0.76,
+            colors=[GROUPS[name][0] for name, _ in groups],
+            startangle=90,
+            counterclock=False,
+            wedgeprops=dict(width=0.34, edgecolor="white", linewidth=1.6),
+        )
+        outer, _ = ax.pie(
+            values,
+            radius=1.12,
+            colors=colors,
+            startangle=90,
+            counterclock=False,
+            wedgeprops=dict(width=0.35, edgecolor="white", linewidth=1.2),
+        )
+
+        # Inner ring subsystem labels
+        for wedge, (name, _), value in zip(inner, groups, totals):
+            if value < 0.092 * total:
+                continue
+            angle = np.deg2rad(0.5 * (wedge.theta1 + wedge.theta2))
+            ax.text(
+                0.59 * np.cos(angle),
+                0.59 * np.sin(angle),
+                name.replace(" / ", "/\n").replace(" ", "\n"),
+                ha="center",
+                va="center",
+                fontsize=11.5 if value >= 0.11 * total else 10.0,
+                fontweight="semibold",
+                color="#1a1a1a",
+            )
+
+        # Outer ring module labels (strictly inside ring for non-target wide wedges) + callouts for targets
+        target_callouts: list[tuple[float, str, float]] = []
+        for wedge, label, value in zip(outer, leaves, values):
+            mid_deg = 0.5 * (wedge.theta1 + wedge.theta2)
+            if label in targets:
+                target_callouts.append((mid_deg, label, value))
+                continue
+            if label == "Other" or value < 0.03 * total:
+                continue
+            rad = np.deg2rad(mid_deg)
+            rotation = mid_deg + (180.0 if 90.0 < mid_deg % 360.0 < 270.0 else 0.0)
+            ax.text(
+                0.945 * np.cos(rad),
+                0.945 * np.sin(rad),
+                _wrap_module_label(label, max_chars=12),
+                ha="center",
+                va="center",
+                rotation=rotation,
+                rotation_mode="anchor",
+                fontsize=7.8,
+                linespacing=0.95,
+                color="#1a1a1a",
+            )
+
+        # Clean external leader callouts for highlighted muon modules (muons1stStep, muonIdONNX)
+        if target_callouts:
+            # Order from top to bottom along the left side so stacked callouts never cross or collide
+            target_callouts.sort(key=lambda item: -np.sin(np.deg2rad(item[0])))
+            placed_y: list[float] = []
+            for mid_deg, label, value in target_callouts:
+                rad = np.deg2rad(mid_deg)
+                wx, wy = 1.11 * np.cos(rad), 1.11 * np.sin(rad)
+                on_left = np.cos(rad) <= 0.15
+                tx = -1.24 if on_left else 1.24
+                ty = max(-1.12, min(1.24, 1.24 * np.sin(rad)))
+                for py in placed_y:
+                    if abs(ty - py) < 0.24:
+                        ty = py - 0.24 if ty <= py else py + 0.24
+                placed_y.append(ty)
+                ms = value / n_events
+                pct = 100.0 * value / total
+                edge_col = "#8f141a" if label == "muons1stStep" else "#c94c1a"
+                ax.annotate(
+                    f"{label}\n{ms:.1f} ms ({pct:.2f}%)",
+                    xy=(wx, wy),
+                    xytext=(tx, ty),
+                    ha="right" if on_left else "left",
+                    va="center",
+                    fontsize=10.5,
+                    fontweight="semibold",
+                    color=edge_col,
+                    bbox=dict(boxstyle="round,pad=0.28", facecolor="white", edgecolor=edge_col, lw=1.2, alpha=0.96),
+                    arrowprops=dict(arrowstyle="-|>,head_length=0.5,head_width=0.28", color=edge_col, lw=1.3,
+                                    connectionstyle="arc3,rad=0.08"),
+                    zorder=10,
+                )
+
+        mean_seconds = total / n_events / 1000.0
+        ax.text(
+            0.0,
+            0.06,
+            f"{mean_seconds:.2f} s/event",
+            ha="center",
+            va="center",
+            fontsize=14.0,
+            fontweight="bold",
+            color="#1a1a1a",
+        )
+        ax.text(
+            0.0,
+            -0.08,
+            "Module-time sum",
+            ha="center",
+            va="center",
+            fontsize=11.0,
+            color="#555555",
+        )
+        ax.set_xlim(-1.95, 1.32)
+        ax.set_ylim(-1.26, 1.36)
+        ax.axis("off")
+
+        handles = [
+            Patch(
+                facecolor=GROUPS[name][0],
+                edgecolor="white",
+                label=f"{name}: {100.0 * value / total:.1f}% ({value / n_events / 1000.0:.2f} s)",
+            )
+            for (name, _), value in zip(groups, totals)
+        ]
+        leg = ax.legend(
+            handles=handles,
+            loc="center left",
+            bbox_to_anchor=(0.94, 0.50),
+            frameon=False,
+            fontsize=13.5,
+            title="Subsystems",
+            title_fontsize=14.5,
+            labelspacing=0.65,
+        )
+        leg._legend_box.align = "left"
+        leg.get_title().set_fontweight("bold")
+        for text_obj, (name, _) in zip(leg.get_texts(), groups):
+            if name == "Muons":
+                text_obj.set_fontweight("bold")
+                text_obj.set_color("#b81d24")
+
+        fig.suptitle(title, x=0.50, y=0.965, fontsize=20, fontweight="bold", color="#1a1a1a")
+        fig.text(0.50, 0.915, subtitle, ha="center", va="top", fontsize=13, color="#444444")
+        fig.text(
+            0.50,
+            0.03,
+            "Σ module wall times incl. I/O  |  inner ring = subsystem, outer ring = module",
+            ha="center",
+            va="bottom",
+            fontsize=11.5,
+            color="#555555",
+        )
+        filename = save_figure(fig, out_path)
+        print(filename)
+
+
+def sunburst_plot(runs: dict, threshold: float, output: Path, cms_label: str = "Private Work", com: float = 14, is_data: bool = False, wp_tpr: float | None = None) -> None:
+    """Render separate non-CMS-style module-time sunbursts for baseline and each ONNX filter mode."""
+    n_events = len(runs["baseline"]["event_ms"])
+    wp_txt = working_point_label(threshold, wp_tpr)
+
+    _draw_single_sunburst(
+        runs["baseline"],
+        title="MuonIdProducer",
+        subtitle=f"CMSSW Full Reconstruction Module-Time Breakdown  |  Events: {n_events:,}",
+        out_path=output / "timing_sunburst_baseline.png",
+        targets={"muons1stStep"},
+    )
+
+    for mode_key, tag, suffix in (
+        ("cpu_filter", "CPU", "onnx_cpu"),
+        ("gpu_filter", "GPU", "onnx_gpu"),
+    ):
+        if mode_key not in runs:
             continue
-        angle = np.deg2rad((wedge.theta1 + wedge.theta2) / 2)
-        ax.text(0.61 * np.cos(angle), 0.61 * np.sin(angle), name.replace(" / ", "/\n"),
-                ha="center", va="center", fontsize=14)
-    for wedge, label, value in zip(outer, leaves, values):
-        if label == "Other" or (value < 0.03 * total and label != "muons1stStep"):
-            continue
-        angle = (wedge.theta1 + wedge.theta2) / 2
-        text = re.sub(r"(TrackCandidates|HitQuadruplets|HitTriplets|LayerClusters|WithMTD|Tracks|Seeds)$", r"\n\1", label)
-        rotation = angle + (180 if 90 < angle % 360 < 270 else 0)
-        ax.text(0.95 * np.cos(np.deg2rad(angle)), 0.95 * np.sin(np.deg2rad(angle)), text,
-                ha="center", va="center", rotation=rotation, fontsize=9)
-    mean_seconds = total / len(run["event_ms"]) / 1000
-    mode_label = "GPU filter" if mode_key == "gpu_filter" else "CPU filter"
-    ax.text(0, 0, f"{mode_label}\n{mean_seconds:.2f} s/event\nModule-time sum", ha="center", va="center", fontsize=17)
-    handles = [Patch(facecolor=GROUPS[name][0], label=f"{name}: {100 * value / total:.1f}%")
-               for (name, _), value in zip(groups, totals)]
-    ax.legend(handles=handles, loc="center left", bbox_to_anchor=(1.02, 0.5), fontsize=15)
-    ax.text(0.5, -0.08, f"Events: {len(run['event_ms']):,}; {working_point_label(threshold, wp_tpr)}\n"
-            "Σ module wall times incl. I/O; inner = subsystem, outer = module",
-            transform=ax.transAxes, ha="center", va="top", fontsize=12)
-    _save(ax, output, "timing_sunburst", cms_label, com=com, is_data=is_data)
+        _draw_single_sunburst(
+            runs[mode_key],
+            title=f"MuonIdProducer + ONNX ({tag})",
+            subtitle=f"CMSSW Full Reconstruction Module-Time Breakdown  |  Events: {n_events:,}  |  {wp_txt}",
+            out_path=output / f"timing_sunburst_{suffix}.png",
+            targets={"muons1stStep", "muonIdONNX"},
+        )
 
 
 def _cov_ellipse_params(x: np.ndarray, y: np.ndarray, confidence: float = 0.95) -> tuple[float, float, float, float, float, float, float] | None:
@@ -510,26 +703,30 @@ def _plot_time_vs_count(
     y_base = np.array([runs["baseline"]["muon_ms"][k] for k in keys], dtype=float)
 
     # 1. Baseline-only Time Usage vs Track Count (matches reference CMS style)
+    b_mean = float(np.mean(y_base))
     _, ax = new_figure("single")
     xmin, xmax, ymin, ymax = _add_scatter_with_ellipse(
         ax, x_base, y_base,
         dot_color="#648eff", fill_color="#d88ec4", edge_color="#6e145b",
+        label=f"MuonIdProducer ({b_mean:.1f} ms)",
         confidence=0.95, zorder_base=2,
     )
     dx = max(xmax - xmin, 1.0)
     dy = max(ymax - ymin, 1.0)
     ax.set(
         xlim=(max(0.0, xmin - 0.10 * dx), xmax + 0.12 * dx),
-        ylim=(max(0.0, ymin - 0.10 * dy), ymax + 0.14 * dy),
+        ylim=(max(0.0, ymin - 0.10 * dy), ymax + 0.18 * dy),
         xlabel=xlabel,
         ylabel="Time Usage [ms]",
+    )
+    ax.legend(
+        loc="upper left", fontsize=16, markerscale=1.6, frameon=True, framealpha=0.9,
     )
     ax.grid(True, alpha=0.45, ls="--", zorder=0)
     _save(ax, output, f"{prefix}_baseline", cms_label, com=com, is_data=is_data)
 
     # 2. Baseline vs Filtered (MuonIdProducer + ONNX) overlay comparison
     _, ax = new_figure("single")
-    b_mean = float(np.mean(y_base))
     bounds = [
         _add_scatter_with_ellipse(
             ax, x_base, y_base,
@@ -564,14 +761,12 @@ def _plot_time_vs_count(
     dy = max(ymax - ymin, 1.0)
     ax.set(
         xlim=(max(0.0, xmin - 0.10 * dx), xmax + 0.12 * dx),
-        ylim=(max(0.0, ymin - 0.06 * dy), ymax + 0.34 * dy),
+        ylim=(max(0.0, ymin - 0.06 * dy), ymax + 0.24 * dy),
         xlabel=xlabel,
         ylabel="Time Usage [ms]",
     )
     ax.legend(
         loc="upper left", fontsize=16, markerscale=1.6, frameon=True, framealpha=0.9,
-        title=f"Events: {len(keys):,} | 95% conf. ellipse | {working_point_label(threshold, wp_tpr)}",
-        title_fontsize=13,
     )
     ax.grid(True, alpha=0.45, ls="--", zorder=0)
     _save(ax, output, prefix, cms_label, com=com, is_data=is_data)
@@ -617,5 +812,5 @@ def plot_benchmark_suite(
     distribution_plot(runs, threshold, output_dir, cms_label=cms_label, com=com, is_data=is_data, wp_tpr=wp_tpr)
     sunburst_plot(runs, threshold, output_dir, cms_label=cms_label, com=com, is_data=is_data, wp_tpr=wp_tpr)
     time_vs_ntracks_plot(runs, threshold, output_dir, cms_label=cms_label, com=com, is_data=is_data, wp_tpr=wp_tpr)
-    for obsolete in ("onnx_timing.png", "muon_retention_pt.png"):
+    for obsolete in ("onnx_timing.png", "muon_retention_pt.png", "timing_sunburst.png"):
         (output_dir / obsolete).unlink(missing_ok=True)

@@ -320,10 +320,13 @@ def _load_prop_loss_history(run_key: str, dataset: str, log_dir: Path | None = N
     name = Path(run_key).name
     if name == "propagator.pt":
         name = Path(run_key).parent.name
+    eos_logs = STAGE_DIRS["04_model"].resolve().parent.parent / "logs"
     search_dirs = []
     if log_dir is not None:
         search_dirs.append(log_dir)
     search_dirs.extend([
+        eos_logs / f"prop_grid_{dataset}",
+        eos_logs,
         ROOT / "logs" / f"prop_grid_{dataset}",
         ROOT / "logs",
     ])

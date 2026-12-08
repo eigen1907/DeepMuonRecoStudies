@@ -22,6 +22,7 @@ import matplotlib
 matplotlib.use("Agg")
 from matplotlib.lines import Line2D
 import matplotlib.pyplot as plt
+from matplotlib.ticker import FixedFormatter, FixedLocator
 import mplhep as hep
 import numpy as np
 
@@ -40,9 +41,10 @@ plt.style.use(hep.style.CMS)
 SERIES_STYLES = (
     ("#4c8bf5", "o"),  # cornflower blue, circle
     ("#ff9219", "s"),  # warm orange, square
-    ("#2ca089", "D"),  # teal, diamond
-    ("#9b59b6", "^"),  # purple, triangle
-    ("#e43d42", "v"),  # crimson, inverted triangle
+    ("#e42536", "D"),  # CMS crimson red, diamond
+    ("#2ca089", "^"),  # teal, triangle
+    ("#9b59b6", "v"),  # purple, inverted triangle
+    ("#333333", "P"),  # charcoal, filled plus
 )
 WP_TARGETS = (0.99, 0.999, 0.9999)
 WP_STYLES = (
@@ -359,6 +361,240 @@ def plot_rejection_vs_pt(
     print(f"Saved {out_file}")
 
 
+def _load_model_loss_history(
+    run_key: str,
+    dataset: str,
+    log_dir: Path | None = None,
+) -> dict | None:
+    """Parse per-epoch loss (and val TNR@99.9% when available) from matcher stdout logs or LCA hydra.log."""
+    model = run_key.split("/", 1)[1] if "/" in run_key else run_key
+    eos_logs = STAGE_DIRS["04_model"].resolve().parent.parent / "logs"
+    search_dirs: list[Path] = []
+    if log_dir is not None:
+        search_dirs.append(log_dir)
+    for base in (eos_logs, ROOT / "logs"):
+        for sub in (
+            f"pre_match_grid_{dataset}",
+            f"post_match_grid_{dataset}",
+            f"e2e_128x8_grid_{dataset}",
+            f"e2e_128x4_grid_{dataset}",
+            f"oracle_matcher_grid_{dataset}",
+        ):
+            search_dirs.append(base / sub)
+        search_dirs.append(base)
+
+    candidates: list[Path] = []
+    for d in search_dirs:
+        if d.is_dir():
+            candidates.extend(sorted(d.glob(f"{model}_*.out")))
+    for log_path in reversed(candidates):
+        txt = log_path.read_text(errors="replace")
+        matches = re.findall(
+            r"\[matcher\s+\S+\s+ep\s+(\d+)/(\d+)\].*?loss=([0-9.]+).*?"
+            r"TNR@99\.5%=([0-9.]+)%.*?TNR@99\.9%=([0-9.]+)%",
+            txt,
+        )
+        if matches:
+            epochs = [int(m[0]) for m in matches]
+            loss = [float(m[2]) for m in matches]
+            tnr995 = [float(m[3]) for m in matches]
+            tnr999 = [float(m[4]) for m in matches]
+            return {
+                "kind": "matcher",
+                "log_file": str(log_path),
+                "epochs": epochs,
+                "loss": loss,
+                "val_tnr995": tnr995,
+                "val_tnr999": tnr999,
+                "min_loss": min(loss),
+                "best_tnr999": max(tnr999),
+            }
+
+    # Fallback: LCA training log (hydra.log inside Stage 04 model dir)
+    hydra_log = STAGE_DIRS["04_model"] / dataset / model / "hydra.log"
+    if hydra_log.is_file():
+        txt = hydra_log.read_text(errors="replace")
+        matches = re.findall(r"GlobalState\(step=\d+,\s*epoch=(\d+)\):\s*\{'loss':\s*([0-9.eE+-]+)", txt)
+        parsed = [(int(ep), float(lv)) for ep, lv in matches if int(ep) >= 1]
+        if parsed:
+            epochs = [p[0] for p in parsed]
+            loss = [p[1] for p in parsed]
+            return {
+                "kind": "lca",
+                "log_file": str(hydra_log),
+                "epochs": epochs,
+                "loss": loss,
+                "min_loss": min(loss),
+            }
+    return None
+
+
+def _nice_log_ticks(ymin: float, ymax: float) -> list[float]:
+    pool = (
+        0.005, 0.01, 0.015, 0.02, 0.025, 0.03, 0.035, 0.04, 0.05, 0.06, 0.08,
+        0.1, 0.12, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5, 0.7, 1.0, 1.5, 2.0,
+    )
+    ticks = [t for t in pool if ymin <= t <= ymax]
+    while len(ticks) > 7:
+        ticks = ticks[::2]
+    return ticks
+
+
+def plot_loss_curve(
+    run_keys: list[str],
+    labels: list[str],
+    datasets: list[str],
+    output: Path,
+    *,
+    cms_label: str = "Private Work",
+    com: float | None = None,
+    legend_title: str = "Muon Gun Simulation",
+    model_name: str | None = None,
+    log_dir: Path | None = None,
+) -> dict | None:
+    """Render CMS-style multi-model training/validation loss curve (and val TNR@99.9% curve for matchers)."""
+    histories = [
+        _load_model_loss_history(rk, ds, log_dir=log_dir)
+        for rk, ds in zip(run_keys, datasets)
+    ]
+    if not any(h is not None for h in histories):
+        print("No training loss logs found; skipping loss_curve.png")
+        return None
+
+    fig, ax = new_figure("square")
+    n_models = len(run_keys)
+    max_ep = 1
+    ymin = float("inf")
+    ymax = 0.0
+    kinds: set[str] = set()
+    loss_summary: dict[str, dict] = {}
+    handles: list[Line2D] = []
+
+    all_mins = [h["min_loss"] for h in histories if h is not None]
+    fmt = ".4f" if (all_mins and min(all_mins) < 0.1) else ".3f"
+    for idx, (rk, lbl, hist) in enumerate(zip(run_keys, labels, histories)):
+        if hist is None:
+            continue
+        col, _ = SERIES_STYLES[idx % len(SERIES_STYLES)]
+        lw = 2.6 if idx == n_models - 1 else 2.2
+        ep = np.asarray(hist["epochs"], dtype=np.int32)
+        lv = np.asarray(hist["loss"], dtype=np.float64)
+        max_ep = max(max_ep, int(ep.max()))
+        ymin = min(ymin, float(lv.min()))
+        ymax = max(ymax, float(lv.max()))
+        kinds.add(hist["kind"])
+
+        show_markers = len(ep) <= 32
+        ax.plot(
+            ep, lv,
+            color=col, lw=lw, ls="-",
+            marker="o" if show_markers else None,
+            ms=4.5 if show_markers else 0,
+            zorder=4 + idx,
+        )
+        handles.append(
+            Line2D(
+                [0], [0], color=col, lw=lw, ls="-",
+                marker="o" if show_markers else None,
+                ms=5 if show_markers else 0,
+                label=f"{lbl}  (min = {hist['min_loss']:{fmt}})",
+            )
+        )
+        loss_summary[rk] = hist
+
+    ax.set_yscale("log")
+    if max_ep <= 32:
+        ax.set_xlim(0.6, max_ep + 0.4)
+        step = 2 if max_ep >= 10 else 1
+        ax.set_xticks(list(range(step, max_ep + 1, step)))
+    else:
+        ax.set_xlim(0, max_ep + 2)
+    ylo = ymin * 0.90
+    yhi = ymax * 1.45
+    ax.set_ylim(ylo, yhi)
+
+    ticks = _nice_log_ticks(ylo, yhi)
+    if ticks:
+        ax.yaxis.set_major_locator(FixedLocator(ticks))
+        ax.yaxis.set_major_formatter(FixedFormatter([f"{t:g}" for t in ticks]))
+        ax.yaxis.set_minor_formatter(FixedFormatter([]))
+
+    if kinds == {"matcher"}:
+        ylabel = "Focal BCE Train Loss"
+    elif kinds == {"lca"}:
+        ylabel = "Validation Focal BCE Loss"
+    else:
+        ylabel = "Focal BCE Loss"
+    ax.set_xlabel("Epoch")
+    ax.set_ylabel(ylabel)
+    ax.tick_params(axis="both", which="major", labelsize=17)
+    ax.grid(True, which="both", alpha=0.16)
+
+    full_title = f"{legend_title}\n{model_name}" if model_name else legend_title
+    leg = ax.legend(
+        handles=handles,
+        loc="upper right",
+        bbox_to_anchor=(0.98, 0.985),
+        frameon=False,
+        alignment="center",
+        fontsize=15.5,
+        title=full_title,
+        title_fontsize=17,
+        handlelength=1.8,
+    )
+    leg._legend_box.align = "center"
+    leg.get_title().set_multialignment("center")
+    _apply_cms_label(ax, cms_label, com)
+
+    out_file = save_figure(fig, output / "loss_curve.png")
+    print(f"Saved {out_file}")
+
+    # Also render per-epoch Validation TNR@99.9% convergence curve when matcher histories exist
+    if all(h is not None and "val_tnr999" in h for h in histories):
+        fig2, ax2 = new_figure("square")
+        handles2: list[Line2D] = []
+        v_min, v_max = 100.0, 0.0
+        for idx, (lbl, hist) in enumerate(zip(labels, histories)):
+            assert hist is not None
+            col, _ = SERIES_STYLES[idx % len(SERIES_STYLES)]
+            lw = 2.6 if idx == n_models - 1 else 2.2
+            ep = np.asarray(hist["epochs"], dtype=np.int32)
+            tnr = np.asarray(hist["val_tnr999"], dtype=np.float64)
+            v_min = min(v_min, float(tnr.min()))
+            v_max = max(v_max, float(tnr.max()))
+            ax2.plot(ep, tnr, color=col, lw=lw, ls="-", marker="o", ms=4.5, zorder=4 + idx)
+            handles2.append(
+                Line2D([0], [0], color=col, lw=lw, ls="-", marker="o", ms=5, label=f"{lbl}  (best = {hist['best_tnr999']:.2f}%)")
+            )
+        ax2.set_xlim(0.6, max_ep + 0.4)
+        step = 2 if max_ep >= 10 else 1
+        ax2.set_xticks(list(range(step, max_ep + 1, step)))
+        span = max(v_max - v_min, 3.0)
+        ax2.set_ylim(max(0.0, np.floor((v_min - 0.35 * span) / 2.0) * 2.0), min(100.0, np.ceil((v_max + 0.15 * span) / 1.0) * 1.0))
+        ax2.set_xlabel("Epoch")
+        ax2.set_ylabel(r"Val Background Rejection @ $\varepsilon_{\mathrm{S}}=99.9\%$ [%]")
+        ax2.tick_params(axis="both", which="major", labelsize=17)
+        ax2.grid(True, which="both", alpha=0.16)
+        leg2 = ax2.legend(
+            handles=handles2,
+            loc="lower right",
+            bbox_to_anchor=(0.98, 0.025),
+            frameon=False,
+            alignment="center",
+            fontsize=15.5,
+            title=full_title,
+            title_fontsize=17,
+            handlelength=1.8,
+        )
+        leg2._legend_box.align = "center"
+        leg2.get_title().set_multialignment("center")
+        _apply_cms_label(ax2, cms_label, com)
+        out_tnr = save_figure(fig2, output / "val_tnr_curve.png")
+        print(f"Saved {out_tnr}")
+
+    return loss_summary
+
+
 def main() -> int:
     os.environ.setdefault("HDF5_USE_FILE_LOCKING", "FALSE")
     ap = argparse.ArgumentParser(description=__doc__)
@@ -381,6 +617,8 @@ def main() -> int:
     ap.add_argument("--pt-legend-pos", choices=("auto", "bottom", "top"), default="auto")
     ap.add_argument("--com", type=float, default=None, help="Optional center-of-mass energy [TeV] (omit to hide)")
     ap.add_argument("--no-com", action="store_true", help="Explicitly omit center-of-mass energy label")
+    ap.add_argument("--log-dir", type=Path, default=None, help="Optional directory containing matcher stdout logs for loss_curve.png")
+    ap.add_argument("--loss-only", action="store_true", help="Only render loss_curve.png (and val_tnr_curve.png) without streaming H5 evaluation")
     ap.add_argument("--local-cache", type=Path, default=None, help="Optional local NVMe dir to xrdcp-stage H5 files")
     args = ap.parse_args()
 
@@ -390,17 +628,13 @@ def main() -> int:
         raise SystemExit("--datasets must have the same length as --runs")
 
     eval_datasets = args.datasets or [None] * len(args.runs)
-    resolved_ds = {
+    resolved_ds_list = [
         ds or (rk.split("/", 1)[0] if "/" in rk else "phase2-mc")
         for rk, ds in zip(args.runs, eval_datasets)
-    }
+    ]
+    resolved_ds = set(resolved_ds_list)
     include_ds = len(resolved_ds) > 1
     labels = args.labels or [_default_label(rk, include_dataset=include_ds) for rk in args.runs]
-
-    entries = [
-        _evaluate_run(rk, lbl, ds, local_cache=args.local_cache)
-        for rk, lbl, ds in zip(args.runs, labels, eval_datasets)
-    ]
 
     # Resolve COM: omit automatically when multiple distinct datasets/energies are compared or --no-com is set
     com = args.com
@@ -408,10 +642,10 @@ def main() -> int:
         com = None
     elif com is None:
         coms = set()
-        for item in entries:
-            ds_yaml = CONFIGS / "datasets" / f"{item['dataset']}.yaml"
+        for ds_tag in resolved_ds_list:
+            ds_yaml = CONFIGS / "datasets" / f"{ds_tag}.yaml"
             if ds_yaml.is_file():
-                coms.add(float(load_yaml_config(dataset=item["dataset"])["dataset"].get("com_energy", 14.0)))
+                coms.add(float(load_yaml_config(dataset=ds_tag)["dataset"].get("com_energy", 14.0)))
         if len(coms) == 1:
             com = next(iter(coms))
 
@@ -419,8 +653,32 @@ def main() -> int:
     out_dir = args.output or (STAGE_DIRS["06_eval_model"] / "compare" / (args.name or default_name))
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    all_phase2 = all(item["dataset"].startswith("phase2") for item in entries)
+    all_phase2 = all(ds_tag.startswith("phase2") for ds_tag in resolved_ds_list)
     resolved_cms = format_cms_llabel(args.cms_label, data=False, phase2=all_phase2)
+
+    if args.loss_only:
+        loss_summary = plot_loss_curve(
+            args.runs,
+            labels,
+            resolved_ds_list,
+            out_dir,
+            cms_label=resolved_cms,
+            com=com,
+            legend_title=args.roc_title,
+            model_name=args.model_name,
+            log_dir=args.log_dir,
+        )
+        mj = out_dir / "compare_metrics.json"
+        if loss_summary and mj.is_file():
+            existing = json.loads(mj.read_text())
+            existing["loss_history"] = loss_summary
+            mj.write_text(json.dumps(existing, indent=2) + "\n")
+        return 0
+
+    entries = [
+        _evaluate_run(rk, lbl, ds, local_cache=args.local_cache)
+        for rk, lbl, ds in zip(args.runs, labels, eval_datasets)
+    ]
 
     plot_roc_comparison(
         entries,
@@ -441,6 +699,17 @@ def main() -> int:
         model_name=args.model_name,
         legend_pos=args.pt_legend_pos,
     )
+    loss_summary = plot_loss_curve(
+        args.runs,
+        labels,
+        resolved_ds_list,
+        out_dir,
+        cms_label=resolved_cms,
+        com=com,
+        legend_title=args.roc_title,
+        model_name=args.model_name,
+        log_dir=args.log_dir,
+    )
 
     summary = {
         "runs": [
@@ -456,6 +725,8 @@ def main() -> int:
             for e in entries
         ]
     }
+    if loss_summary:
+        summary["loss_history"] = loss_summary
     (out_dir / "compare_metrics.json").write_text(json.dumps(summary, indent=2) + "\n")
     print(f"Saved {out_dir / 'compare_metrics.json'}")
     return 0

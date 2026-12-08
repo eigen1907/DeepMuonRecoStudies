@@ -10,6 +10,9 @@ MODE="$2"         # baseline | cpu_nonfilter | cpu_filter | gpu_nonfilter | gpu_
 EVENTS="${3:-100}"
 THRESHOLD="${4:-auto}"
 EVAL_TAG="${5:-phase2-mc}"
+SKIP_EVENTS="${6:-0}"
+CHUNK_TAG="${7:-}"
+[[ "$CHUNK_TAG" != "all" ]] || CHUNK_TAG=""
 
 : "${DMR_WORKSPACE_DIR:?DMR_WORKSPACE_DIR required}"
 : "${DMR_STUDIES_DIR:?DMR_STUDIES_DIR required}"
@@ -17,11 +20,12 @@ EVAL_TAG="${5:-phase2-mc}"
 
 RAW_INPUT="${DMR_BENCH_INPUT:-${DMR_PHASE2_RAW_DEFAULT:?DMR_BENCH_INPUT required}}"
 CMSSW_VER="${DMR_CMSSW_VERSION:-CMSSW_14_0_9}"
+STREAM_INPUT="${DMR_STREAM_INPUT:-0}"
 MODEL_PATH="$DMR_OUTPUT_ROOT/07_onnx/$RUN_KEY/model.onnx"
 
 echo "=== Condor Stage 08 CMSSW Benchmark ==="
 echo "Host: $(hostname) | Date: $(date -Is)"
-echo "RUN_KEY=$RUN_KEY MODE=$MODE EVENTS=$EVENTS THRESHOLD=$THRESHOLD"
+echo "RUN_KEY=$RUN_KEY MODE=$MODE EVENTS=$EVENTS SKIP=$SKIP_EVENTS CHUNK=${CHUNK_TAG:-all} THRESHOLD=$THRESHOLD STREAM=$STREAM_INPUT"
 [[ "$MODE" != gpu_* ]] || nvidia-smi || { echo "ERROR: GPU requested but nvidia-smi failed" >&2; exit 1; }
 
 if [[ "$THRESHOLD" == "auto" ]]; then
@@ -60,11 +64,23 @@ mkdir -p "$LOCAL_RUN"
 
 LOCAL_RAW="$SCRATCH/input_raw.root"
 trap 'rm -rf "$LOCAL_RAW" "$LOCAL_RUN" "$SCRATCH/model.onnx"' EXIT
-if [[ "$RAW_INPUT" =~ ^/eos/(home-|user/)([a-z0-9])/(.+)$ ]]; then
-  xrdcp -f -s "root://eoshome-${BASH_REMATCH[2]}.cern.ch//eos/user/${BASH_REMATCH[2]}/${BASH_REMATCH[3]}" "$LOCAL_RAW" \
-    || cp "$RAW_INPUT" "$LOCAL_RAW"
+if [[ "$STREAM_INPUT" == "1" ]]; then
+  if [[ -n "$CHUNK_TAG" ]]; then
+    sleep $((RANDOM % 20))
+  fi
+  if [[ "$RAW_INPUT" =~ ^/eos/(home-|user/)([a-z0-9])/(.+)$ ]]; then
+    CMS_INPUT="root://eoshome-${BASH_REMATCH[2]}.cern.ch//eos/user/${BASH_REMATCH[2]}/${BASH_REMATCH[3]}"
+  else
+    CMS_INPUT="file:$RAW_INPUT"
+  fi
 else
-  cp "$RAW_INPUT" "$LOCAL_RAW"
+  if [[ "$RAW_INPUT" =~ ^/eos/(home-|user/)([a-z0-9])/(.+)$ ]]; then
+    xrdcp -f -s "root://eoshome-${BASH_REMATCH[2]}.cern.ch//eos/user/${BASH_REMATCH[2]}/${BASH_REMATCH[3]}" "$LOCAL_RAW" \
+      || cp "$RAW_INPUT" "$LOCAL_RAW"
+  else
+    cp "$RAW_INPUT" "$LOCAL_RAW"
+  fi
+  CMS_INPUT="file:$LOCAL_RAW"
 fi
 
 AREA=onnx
@@ -98,6 +114,9 @@ fi
 
 printf '%s\n' "mode=$MODE" "input=file:$RAW_INPUT" "maxEvents=$EVENTS" \
   "threshold=$THRESHOLD" "backend=$BACKEND" > "$LOCAL_RUN/settings.txt"
+if [[ "$SKIP_EVENTS" != "0" || -n "$CHUNK_TAG" ]]; then
+  printf 'skipEvents=%s\nchunk=%s\nhost=%s\n' "$SKIP_EVENTS" "${CHUNK_TAG:-all}" "$(hostname)" >> "$LOCAL_RUN/settings.txt"
+fi
 if [[ "$MODE" != "baseline" ]]; then
   cp "$MODEL_PATH" "$SCRATCH/model.onnx"
   printf 'modelSHA256=%s\nuseOuterState=%s\n' "$(sha256sum "$SCRATCH/model.onnx" | cut -d ' ' -f 1)" "$USE_OUTER_STATE" >> "$LOCAL_RUN/settings.txt"
@@ -121,10 +140,28 @@ else
   BENCH_CFG="$DMR_STUDIES_DIR/scripts/08_eval_cmssw/benchmark_cfg.py"
   EXTRA_ARGS=()
 fi
-echo "Running cmsRun $(basename "$BENCH_CFG") ($CMSSW_VER, mode=$MODE, events=$EVENTS, threshold=$THRESHOLD, useOuterState=$USE_OUTER_STATE)..."
-/usr/bin/time -v -o time.txt cmsRun "$BENCH_CFG" \
-  "mode=$MODE" "inputFiles=file:$LOCAL_RAW" "maxEvents=$EVENTS" \
-  "threshold=$THRESHOLD" "modelPath=$MODEL_ARG" "useOuterState=$USE_OUTER_STATE" "${EXTRA_ARGS[@]}" > run.log 2>&1
+echo "Running cmsRun $(basename "$BENCH_CFG") ($CMSSW_VER, mode=$MODE, events=$EVENTS, skip=$SKIP_EVENTS, threshold=$THRESHOLD, useOuterState=$USE_OUTER_STATE)..."
+rc=0
+for attempt in 1 2; do
+  set +e
+  /usr/bin/time -v -o time.txt cmsRun "$BENCH_CFG" \
+    "mode=$MODE" "inputFiles=$CMS_INPUT" "maxEvents=$EVENTS" "skipEvents=$SKIP_EVENTS" \
+    "threshold=$THRESHOLD" "modelPath=$MODEL_ARG" "useOuterState=$USE_OUTER_STATE" "${EXTRA_ARGS[@]}" > run.log 2>&1
+  rc=$?
+  set -e
+  if [[ $rc -eq 0 ]]; then
+    break
+  fi
+  echo "cmsRun attempt $attempt failed (exit=$rc)" >&2
+  tail -n 25 run.log >&2 || true
+  if [[ $attempt -lt 2 && ($rc -eq 84 || $rc -eq 85) ]]; then
+    echo "Transient XRootD/file error (exit=$rc); retrying after 15s..." >&2
+    rm -f resources.json
+    sleep 15
+  else
+    exit $rc
+  fi
+done
 
 grep -aE "MuonIdONNX inference:|DeepMuonReco selection:" run.log || true
 
@@ -141,9 +178,14 @@ PY
 
 TRAIN_DS="${RUN_KEY%%/*}"
 if [[ "$EVAL_TAG" == "$TRAIN_DS" ]]; then
-  DEST="$DMR_OUTPUT_ROOT/08_eval_cmssw/$RUN_KEY/runs/$MODE"
+  BASE_DEST="$DMR_OUTPUT_ROOT/08_eval_cmssw/$RUN_KEY"
 else
-  DEST="$DMR_OUTPUT_ROOT/08_eval_cmssw/$RUN_KEY/on_$EVAL_TAG/runs/$MODE"
+  BASE_DEST="$DMR_OUTPUT_ROOT/08_eval_cmssw/$RUN_KEY/on_$EVAL_TAG"
+fi
+if [[ -n "$CHUNK_TAG" ]]; then
+  DEST="$BASE_DEST/chunks/$MODE/$CHUNK_TAG"
+else
+  DEST="$BASE_DEST/runs/$MODE"
 fi
 mkdir -p "$DEST"
 cp -a "$LOCAL_RUN/." "$DEST/"

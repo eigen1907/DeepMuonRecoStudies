@@ -17,8 +17,8 @@ from matplotlib.ticker import MaxNLocator
 import mplhep as hep
 import numpy as np
 
-from studies.paths import METADATA
-from studies.plot_style import new_figure, save_figure
+from studies.paths import METADATA, STAGE_DIRS
+from studies.plot_style import apply_cms_label, new_figure, save_figure
 
 
 plt.style.use(hep.style.CMS)
@@ -196,19 +196,61 @@ def read_runs(directory: Path) -> tuple[dict, float]:
     return runs, threshold
 
 
-def working_point_label(threshold: float) -> str:
+def resolve_working_point_tpr(input_dir: Path, threshold: float) -> float | None:
+    """Resolve requested signal-efficiency working point matching ``threshold`` from Stage 06/07 metadata."""
+    # Expected layout: .../08_eval_cmssw/<train_ds>/<model>[/on_<eval_ds>]/runs
+    candidates: list[Path] = []
+    parts = input_dir.resolve().parts
+    if "08_eval_cmssw" in parts:
+        idx = parts.index("08_eval_cmssw")
+        rel = parts[idx + 1 :]
+        if len(rel) >= 2:
+            run_key = Path(rel[0]) / rel[1]
+            candidates.extend([
+                STAGE_DIRS["07_onnx"] / run_key / "working_points.json",
+                STAGE_DIRS["06_eval_model"] / run_key / "metrics.json",
+                STAGE_DIRS["07_onnx"] / run_key / "onnx_meta.json",
+            ])
+            if len(rel) >= 3 and rel[2].startswith("on_"):
+                candidates.insert(1, STAGE_DIRS["06_eval_model"] / run_key / rel[2] / "metrics.json")
+    for path in candidates:
+        if not path.is_file():
+            continue
+        try:
+            data = json.loads(path.read_text())
+        except (OSError, ValueError):
+            continue
+        wps = data.get("working_points")
+        if isinstance(wps, list):
+            for wp in wps:
+                if "threshold" in wp and "tpr_requested" in wp:
+                    if np.isclose(float(wp["threshold"]), threshold, rtol=0.0, atol=1e-4):
+                        return float(wp["tpr_requested"])
     if np.isclose(threshold, 0.38735, rtol=0, atol=1e-8):
-        return r"$\epsilon_{\mathrm{signal}} = 99.9\%$"
+        return 0.999
+    return None
+
+
+def working_point_label(threshold: float, tpr: float | None = None) -> str:
+    if tpr is not None:
+        return rf"$\epsilon_{{\mathrm{{sig}}}} = {100.0 * tpr:g}\%$"
+    if np.isclose(threshold, 0.38735, rtol=0, atol=1e-8):
+        return r"$\epsilon_{\mathrm{sig}} = 99.9\%$"
     return f"Threshold = {threshold:g}"
 
 
 def _save(ax, output: Path, name: str, cms_label: str, right_ax=None, com: float = 14, is_data: bool = False) -> None:
     sunburst = name == "timing_sunburst"
     com_txt = f"({com:g} TeV)"
-    hep.cms.label(
-        cms_label, ax=ax, data=is_data, com=com,
+    is_long = cms_label.startswith("Phase 2")
+    base_fs = 20 if right_ax is not None else (21 if is_long else 24)
+    apply_cms_label(
+        ax,
+        cms_label,
+        data=is_data,
+        com=com,
         rlabel="" if right_ax is not None or sunburst else None,
-        fontsize=20 if right_ax is not None else 24,
+        fontsize=base_fs,
     )
     if right_ax is not None:
         if hasattr(hep.label, "lumitext"):
@@ -216,12 +258,12 @@ def _save(ax, output: Path, name: str, cms_label: str, right_ax=None, com: float
         else:
             right_ax.set_title(com_txt, loc="right", fontsize=20)
     if sunburst:
-        ax.figure.text(0.975, 0.92, com_txt, ha="right", va="bottom", fontsize=24)
+        ax.figure.text(0.975, 0.92, com_txt, ha="right", va="bottom", fontsize=22 if is_long else 24)
     filename = save_figure(ax.figure, output / f"{name}.png")
     print(filename)
 
 
-def timing_plot(runs: dict, threshold: float, output: Path, cms_label: str = "Private Work", com: float = 14, is_data: bool = False) -> None:
+def timing_plot(runs: dict, threshold: float, output: Path, cms_label: str = "Private Work", com: float = 14, is_data: bool = False, wp_tpr: float | None = None) -> None:
     keys = sorted(runs["baseline"]["muon_ms"])
     baseline = np.array([runs["baseline"]["muon_ms"][key] for key in keys])
     if np.any(baseline <= 0):
@@ -238,7 +280,7 @@ def timing_plot(runs: dict, threshold: float, output: Path, cms_label: str = "Pr
                    edgecolors="none", alpha=0.65, label=device.upper())
     ax.set(xlim=(baseline.min() * 0.9, baseline.max() * 1.05), ylim=(0, max(1, max(ratios)) * 1.2),
            xlabel="Baseline [ms]", ylabel="Filtered / Baseline")
-    ax.text(0.04, 0.95, f"Events: {len(keys):,}\n{working_point_label(threshold)}",
+    ax.text(0.04, 0.95, f"Events: {len(keys):,}\n{working_point_label(threshold, wp_tpr)}",
             transform=ax.transAxes, va="top", fontsize=19)
     ax.legend(loc="lower right", fontsize=21, markerscale=1.7,
               title="Filtered = MuonIdProducer + ONNX", title_fontsize=12)
@@ -246,42 +288,56 @@ def timing_plot(runs: dict, threshold: float, output: Path, cms_label: str = "Pr
     _save(ax, output, "paired_timing", cms_label, com=com, is_data=is_data)
 
 
-def distribution_plot(runs: dict, threshold: float, output: Path, cms_label: str = "Private Work", com: float = 14, is_data: bool = False) -> None:
+def distribution_plot(runs: dict, threshold: float, output: Path, cms_label: str = "Private Work", com: float = 14, is_data: bool = False, wp_tpr: float | None = None) -> None:
     keys = sorted(runs["baseline"]["muon_ms"])
     devices = [d for d in ("cpu", "gpu") if f"{d}_filter" in runs]
     active_modes = ["baseline"] + [f"{d}_filter" for d in devices]
-    times = {mode: np.array([runs[mode]["chain_ms"][key] for key in keys]) for mode in active_modes}
+    times = {mode: np.array([runs[mode]["chain_ms"][key] for key in keys], dtype=float) for mode in active_modes}
     baseline = times["baseline"]
-    maximum = max(values.max() for values in times.values())
-    bins = np.linspace(0, maximum * 1.1, 21)
-    if len(devices) == 1:
-        fig, axes = new_figure("single")
-        axes_list = [axes]
-    else:
-        fig, axes = new_figure("wide", 1, len(devices), sharex=True, sharey=True)
-        axes_list = list(axes)
-        fig.subplots_adjust(wspace=0.08)
-    peak = 0
-    for device, ax in zip(devices, axes_list):
-        run = runs[device + "_filter"]
-        muon_mean = np.mean([run["muon_ms"][key] for key in keys])
-        onnx_mean = np.mean([run["onnx_ms"][key] for key in keys])
-        curves = (
-            (f"MuonIdProducer\n({baseline.mean():.1f} ms)", baseline, "#55aaff"),
-            (f"MuonIdProducer + ONNX\n({muon_mean:.1f} + {onnx_mean:.1f} ms)", times[device + "_filter"], "#8a8a8a"),
-        )
-        for label, values, color in curves:
-            counts, _, _ = ax.hist(values, bins=bins, histtype="step", lw=2, color=color, label=label)
-            peak = max(peak, counts.max())
-        ax.set(xlabel="Time [ms]", xlim=(bins[0], bins[-1]))
-        ax.yaxis.set_major_locator(MaxNLocator(integer=True))
-        ax.text(0.04, 0.95, device.upper(), transform=ax.transAxes, va="top", fontsize=21, fontweight="bold")
-        ax.text(0.04, 0.84, f"Events: {len(keys):,}\n{working_point_label(threshold)}",
-                transform=ax.transAxes, va="top", fontsize=14)
-        ax.legend(loc="upper right", fontsize=13)
-        ax.grid(alpha=0.2, ls=":")
-    axes_list[0].set(ylabel="Events", ylim=(0, max(peak, 1) * 1.5))
-    _save(axes_list[0], output, "timing_distribution", cms_label, right_ax=axes_list[1] if len(axes_list) > 1 else None, com=com, is_data=is_data)
+    b_mean = float(baseline.mean())
+    hi = max(float(np.percentile(values, 99.8)) if len(values) >= 50 else float(values.max()) for values in times.values())
+    bins = np.linspace(0.0, hi * 1.08, 29)
+
+    _, ax = new_figure("single")
+    curves: list[tuple[str, np.ndarray, str]] = [
+        (f"MuonIdProducer ({b_mean:.1f} ms)", baseline, "#4c8bf5"),
+    ]
+    dev_colors = {"cpu": "#f49a38", "gpu": "#2ca089"}
+    for device in devices:
+        run = runs[f"{device}_filter"]
+        vals = times[f"{device}_filter"]
+        muon_mean = float(np.mean([run["muon_ms"][key] for key in keys]))
+        onnx_mean = float(np.mean([run["onnx_ms"][key] for key in keys]))
+        tot_mean = float(vals.mean())
+        speedup = b_mean / tot_mean if tot_mean > 0 else float("nan")
+        lbl = f"MuonIdProducer + ONNX ({device})\n({muon_mean:.1f} + {onnx_mean:.1f} ms, {speedup:.2f}x)"
+        curves.append((lbl, vals, dev_colors[device]))
+
+    peak = 0.0
+    for label, values, color in curves:
+        weights = np.full(len(values), 1.0 / max(len(values), 1), dtype=float)
+        ax.hist(values, bins=bins, weights=weights, histtype="stepfilled", alpha=0.12, color=color)
+        counts, _, _ = ax.hist(values, bins=bins, weights=weights, histtype="step", lw=2.4, color=color, label=label)
+        peak = max(peak, float(counts.max()))
+
+    ax.set(
+        xlabel="Time [ms]",
+        ylabel="Normalized",
+        xlim=(bins[0], bins[-1]),
+        ylim=(0.0, max(peak, 1e-3) * 1.32),
+    )
+    wp_txt = working_point_label(threshold, wp_tpr)
+    leg = ax.legend(
+        loc="upper right",
+        fontsize=14.5,
+        frameon=True,
+        framealpha=0.92,
+        title=f"Working Point: {wp_txt}",
+        title_fontsize=15.5,
+    )
+    leg._legend_box.align = "left"
+    ax.grid(alpha=0.25, ls=":")
+    _save(ax, output, "timing_distribution", cms_label, com=com, is_data=is_data)
 
 
 def group_modules(modules: list[dict]) -> dict[str, list[tuple[str, float]]]:
@@ -309,7 +365,7 @@ def group_modules(modules: list[dict]) -> dict[str, list[tuple[str, float]]]:
     return grouped
 
 
-def sunburst_plot(runs: dict, threshold: float, output: Path, cms_label: str = "Private Work", com: float = 14, is_data: bool = False) -> None:
+def sunburst_plot(runs: dict, threshold: float, output: Path, cms_label: str = "Private Work", com: float = 14, is_data: bool = False, wp_tpr: float | None = None) -> None:
     mode_key = "gpu_filter" if "gpu_filter" in runs else "cpu_filter"
     run = runs[mode_key]
     groups = sorted(group_modules(run["modules"]).items(), key=lambda item: -sum(v for _, v in item[1]))
@@ -356,7 +412,7 @@ def sunburst_plot(runs: dict, threshold: float, output: Path, cms_label: str = "
     handles = [Patch(facecolor=GROUPS[name][0], label=f"{name}: {100 * value / total:.1f}%")
                for (name, _), value in zip(groups, totals)]
     ax.legend(handles=handles, loc="center left", bbox_to_anchor=(1.02, 0.5), fontsize=15)
-    ax.text(0.5, -0.08, f"Events: {len(run['event_ms']):,}; {working_point_label(threshold)}\n"
+    ax.text(0.5, -0.08, f"Events: {len(run['event_ms']):,}; {working_point_label(threshold, wp_tpr)}\n"
             "Σ module wall times incl. I/O; inner = subsystem, outer = module",
             transform=ax.transAxes, ha="center", va="top", fontsize=12)
     _save(ax, output, "timing_sunburst", cms_label, com=com, is_data=is_data)
@@ -443,6 +499,7 @@ def _plot_time_vs_count(
     cms_label: str = "Private Work",
     com: float = 14,
     is_data: bool = False,
+    wp_tpr: float | None = None,
 ) -> None:
     """Plot per-event Time Usage [ms] vs a track-multiplicity key with 95% confidence ellipses."""
     keys = sorted(runs["baseline"]["muon_ms"])
@@ -513,7 +570,7 @@ def _plot_time_vs_count(
     )
     ax.legend(
         loc="upper left", fontsize=16, markerscale=1.6, frameon=True, framealpha=0.9,
-        title=f"Events: {len(keys):,} | 95% conf. ellipse | {working_point_label(threshold)}",
+        title=f"Events: {len(keys):,} | 95% conf. ellipse | {working_point_label(threshold, wp_tpr)}",
         title_fontsize=13,
     )
     ax.grid(True, alpha=0.45, ls="--", zorder=0)
@@ -527,6 +584,7 @@ def time_vs_ntracks_plot(
     cms_label: str = "Private Work",
     com: float = 14,
     is_data: bool = False,
+    wp_tpr: float | None = None,
 ) -> None:
     """Plot Time Usage [ms] vs both Number of Tracks (total) and Number of Good Tracks."""
     keys = sorted(runs["baseline"]["muon_ms"])
@@ -536,12 +594,12 @@ def time_vs_ntracks_plot(
     _plot_time_vs_count(
         runs, threshold, output,
         track_key="total_tracks", xlabel="Number of Tracks", prefix="time_vs_ntracks",
-        cms_label=cms_label, com=com, is_data=is_data,
+        cms_label=cms_label, com=com, is_data=is_data, wp_tpr=wp_tpr,
     )
     _plot_time_vs_count(
         runs, threshold, output,
         track_key="eval_tracks", xlabel="Number of Good Tracks", prefix="time_vs_ngoodtracks",
-        cms_label=cms_label, com=com, is_data=is_data,
+        cms_label=cms_label, com=com, is_data=is_data, wp_tpr=wp_tpr,
     )
 
 
@@ -553,10 +611,11 @@ def plot_benchmark_suite(
     is_data: bool = False,
 ) -> None:
     runs, threshold = read_runs(input_dir)
+    wp_tpr = resolve_working_point_tpr(input_dir, threshold)
     output_dir.mkdir(parents=True, exist_ok=True)
-    timing_plot(runs, threshold, output_dir, cms_label=cms_label, com=com, is_data=is_data)
-    distribution_plot(runs, threshold, output_dir, cms_label=cms_label, com=com, is_data=is_data)
-    sunburst_plot(runs, threshold, output_dir, cms_label=cms_label, com=com, is_data=is_data)
-    time_vs_ntracks_plot(runs, threshold, output_dir, cms_label=cms_label, com=com, is_data=is_data)
+    timing_plot(runs, threshold, output_dir, cms_label=cms_label, com=com, is_data=is_data, wp_tpr=wp_tpr)
+    distribution_plot(runs, threshold, output_dir, cms_label=cms_label, com=com, is_data=is_data, wp_tpr=wp_tpr)
+    sunburst_plot(runs, threshold, output_dir, cms_label=cms_label, com=com, is_data=is_data, wp_tpr=wp_tpr)
+    time_vs_ntracks_plot(runs, threshold, output_dir, cms_label=cms_label, com=com, is_data=is_data, wp_tpr=wp_tpr)
     for obsolete in ("onnx_timing.png", "muon_retention_pt.png"):
         (output_dir / obsolete).unlink(missing_ok=True)

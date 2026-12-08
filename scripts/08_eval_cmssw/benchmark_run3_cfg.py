@@ -18,6 +18,7 @@ for name, default, kind, description in (
     ("useOuterState", 0, VarParsing.varType.int, "1 to feed outer track state (Propagator models), 0 for inner state"),
     ("isData", 0, VarParsing.varType.int, "1 for Run-3 Data (AOD), 0 for Run-3 MC (RECO)"),
     ("globalTag", "", VarParsing.varType.string, "Optional GlobalTag override"),
+    ("skipEvents", 0, VarParsing.varType.int, "Number of input events to skip before processing"),
     ("validationOutput", "", VarParsing.varType.string, "Optional EDM validation file"),
 ):
     options.register(name, default, VarParsing.multiplicity.singleton, kind, description)
@@ -27,6 +28,8 @@ if options.mode not in ("baseline", "cpu_nonfilter", "cpu_filter", "gpu_nonfilte
     raise ValueError("Unknown benchmark mode: " + options.mode)
 if not math.isfinite(options.threshold) or not 0 <= options.threshold <= 1:
     raise ValueError("threshold must be a probability between 0 and 1")
+if options.skipEvents < 0:
+    raise ValueError("skipEvents must be non-negative")
 if not options.inputFiles and options.maxEvents != 0:
     raise ValueError("Pass inputFiles=file:/path/to/run3-input.root")
 
@@ -68,7 +71,11 @@ else:
 process.GlobalTag = GlobalTag(process.GlobalTag, gt, "")
 process.maxEvents = cms.untracked.PSet(input=cms.untracked.int32(options.maxEvents))
 process.source = (
-    cms.Source("PoolSource", fileNames=cms.untracked.vstring(options.inputFiles))
+    cms.Source(
+        "PoolSource",
+        fileNames=cms.untracked.vstring(options.inputFiles),
+        skipEvents=cms.untracked.uint32(options.skipEvents),
+    )
     if options.inputFiles else cms.Source("EmptySource")
 )
 process.options = cms.untracked.PSet(

@@ -14,6 +14,7 @@ if str(ROOT / "src") not in sys.path:
 from studies.benchmark import plot_benchmark_suite
 from studies.config import load_yaml_config
 from studies.paths import CONFIGS, DEFAULT_DATASET_TAG, stage_run_dir
+from studies.plot_style import format_cms_llabel
 
 
 def main() -> None:
@@ -38,9 +39,10 @@ def main() -> None:
         ds_cfg = load_yaml_config(dataset=eval_dataset)["dataset"]
         com = float(ds_cfg.get("com_energy", 14.0))
         is_data = bool(ds_cfg.get("is_data", False))
+    resolved_cms = format_cms_llabel(args.cms_label, data=is_data, phase2=eval_dataset.startswith("phase2"))
     try:
         plot_benchmark_suite(
-            input_dir, output_dir, cms_label=args.cms_label, com=com, is_data=is_data,
+            input_dir, output_dir, cms_label=resolved_cms, com=com, is_data=is_data,
         )
     except (OSError, ValueError, KeyError, TypeError) as error:
         parser.error(str(error))

@@ -240,9 +240,9 @@ def plot_roc_comparison(
     )
     ax.tick_params(axis="both", which="major", labelsize=17)
     full_title = f"{legend_title}\n{model_name}" if model_name else legend_title
-    # If a low WP horizontal guide (e.g. Zero-Shot R@99.9 ~ 0.15) crosses the lower-left corner,
+    # If a visible low WP horizontal guide (e.g. Zero-Shot R@99.9 ~ 0.15) crosses the lower-left corner,
     # shift the legend into the clean middle-left band so it never collides with dotted guides.
-    low_guides = [r for r in r_vals_for_ylim if r < ymin + 0.26 * (1.0 - ymin)]
+    low_guides = [r for r in r_vals_for_ylim if ymin <= r < ymin + 0.26 * (1.0 - ymin)]
     leg_loc, leg_anchor = ("center left", (0.02, 0.48)) if low_guides else ("lower left", (0.02, 0.025))
     leg = ax.legend(
         loc=leg_loc,
@@ -278,12 +278,15 @@ def plot_rejection_vs_pt(
     model_handles: list[Line2D] = []
     high_pt_vals: list[float] = []
     low_pt_vals: list[float] = []
+    all_rates: list[float] = []
     for idx, item in enumerate(entries):
         color, marker = SERIES_STYLES[idx % len(SERIES_STYLES)]
         den = item["pt_bg_den"]
         for tpr_req, ls, _ in WP_STYLES:
             valid, rate, err = binomial_rate(item["pt_bg_pass"][tpr_req], den, complement=True)
             cx = centers[valid]
+            if rate.size:
+                all_rates.extend(rate.tolist())
             if np.any(cx >= 25.0):
                 high_pt_vals.append(float(np.max(rate[cx >= 25.0])))
             if np.any((cx >= 5.0) & (cx <= 30.0)):
@@ -318,14 +321,30 @@ def plot_rejection_vs_pt(
     )
     ax.tick_params(axis="both", which="major", labelsize=17)
 
-    # Choose top vs bottom legend band to guarantee zero overlap with data curves
-    use_top = (
-        legend_pos == "top"
-        or (legend_pos == "auto" and bool(high_pt_vals) and max(high_pt_vals) < 0.72 and bool(low_pt_vals) and min(low_pt_vals) < 0.25)
-    )
-    if use_top:
+    # Choose bottom / middle / top legend band to guarantee zero overlap with data curves
+    if legend_pos == "top":
+        band = "top"
+    elif legend_pos == "middle":
+        band = "middle"
+    elif legend_pos == "bottom":
+        band = "bottom"
+    else:
+        bottom_busy = bool(all_rates) and min(all_rates) < 0.25
+        top_busy = bool(high_pt_vals) and max(high_pt_vals) >= 0.72
+        mid_clear = not any(0.26 <= r <= 0.64 for r in all_rates)
+        if bottom_busy and not top_busy:
+            band = "top"
+        elif bottom_busy and top_busy and mid_clear:
+            band = "middle"
+        else:
+            band = "bottom"
+
+    if band == "top":
         m_loc, m_anchor = "upper left", (0.14, 0.98)
         w_loc, w_anchor = "upper right", (0.98, 0.98)
+    elif band == "middle":
+        m_loc, m_anchor = "center left", (0.02, 0.45)
+        w_loc, w_anchor = "center right", (0.98, 0.45)
     else:
         m_loc, m_anchor = "lower left", (0.02, 0.03)
         w_loc, w_anchor = "lower right", (0.98, 0.03)
@@ -629,7 +648,7 @@ def main() -> int:
         default=None,
         help="Optional second zoomed ROC plot (roc_comparison_zoom.png) with this y-axis minimum",
     )
-    ap.add_argument("--pt-legend-pos", choices=("auto", "bottom", "top"), default="auto")
+    ap.add_argument("--pt-legend-pos", choices=("auto", "bottom", "middle", "top"), default="auto")
     ap.add_argument("--com", type=float, default=None, help="Optional center-of-mass energy [TeV] (omit to hide)")
     ap.add_argument("--no-com", action="store_true", help="Explicitly omit center-of-mass energy label")
     ap.add_argument("--log-dir", type=Path, default=None, help="Optional directory containing matcher stdout logs for loss_curve.png")

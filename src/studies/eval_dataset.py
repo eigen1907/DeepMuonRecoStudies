@@ -58,9 +58,16 @@ def _read_sample_csr(file: h5py.File, path: Path) -> tuple[dict[str, np.ndarray]
             arr_counts[name] = np.zeros(total, dtype=np.int64)
 
     arr_counts["tracks"] = np.zeros(total, dtype=np.int64)
+    arr_counts["good_tracks"] = arr_counts["tracks"]
     arr_counts["tracker_muons"] = np.zeros(total, dtype=np.int64)
     arr_counts["matched_muons"] = np.zeros(total, dtype=np.int64) if has_matched else np.array([], dtype=np.int64)
     arr_counts["truth_muons"] = np.zeros(total, dtype=np.int64) if has_tp else np.array([], dtype=np.int64)
+    if "evt_n_all_tracks" in file:
+        arr_counts["inner_tracks"] = np.asarray(file["evt_n_all_tracks"][:], dtype=np.int64)
+    elif "event_n_tracks" in file:
+        arr_counts["inner_tracks"] = np.asarray(file["event_n_tracks"][:], dtype=np.int64)
+    else:
+        arr_counts["inner_tracks"] = np.array([], dtype=np.int64)
 
     maps = (
         {
@@ -117,6 +124,11 @@ def _read_sample_csr(file: h5py.File, path: Path) -> tuple[dict[str, np.ndarray]
                 if np.any(m):
                     maps[name] += np.histogram2d(pt[m], eta[m], bins=(PT_EDGES, ETA_EDGES))[0]
 
+    arr_counts["good_tracks"] = arr_counts["tracks"]
+    if len(arr_counts["inner_tracks"]) == 0:
+        all_trks = np.diff(trk_offs)
+        if np.any(all_trks > arr_counts["good_tracks"]):
+            arr_counts["inner_tracks"] = all_trks
     print(
         f"{path.name} (CSR): {total:,} events, truth={'available' if truth else ('track-only' if has_matched else 'unavailable')}, "
         f"2D={'yes' if has_kinematics else 'no'}"
@@ -148,7 +160,7 @@ def read_sample(path: Path) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray
         if truth:
             keys.update(("track_is_matched_muon", "tp_pdg_id", "tp_status"))
 
-        counts = {key: [] for key in ("tracks", "tracker_muons", "matched_muons", "truth_muons", *PRIMITIVES)}
+        counts = {key: [] for key in ("tracks", "inner_tracks", "tracker_muons", "matched_muons", "truth_muons", *PRIMITIVES)}
         maps = (
             {
                 key: np.zeros((100, 60), dtype=np.float64)
@@ -166,6 +178,7 @@ def read_sample(path: Path) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray
                 muon = chunk["track_is_trk_muon"][i] == 1
                 selected = chunk["track_is_good_track"][i] == 1
                 counts["tracks"].append(int(np.count_nonzero(selected)))
+                counts["inner_tracks"].append(int(len(selected)))
                 counts["tracker_muons"].append(int(np.count_nonzero(selected & muon)))
                 for name, branch in PRIMITIVES.items():
                     counts[name].append(len(chunk[branch][i]))
@@ -193,6 +206,9 @@ def read_sample(path: Path) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray
         print(f"{path.name}: {total:,} events, truth={'available' if truth else 'unavailable'}, 2D={'yes' if has_kinematics else 'no'}")
 
     arr_counts = {name: np.asarray(values) for name, values in counts.items()}
+    arr_counts["good_tracks"] = arr_counts["tracks"]
+    if not np.any(arr_counts["inner_tracks"] > arr_counts["good_tracks"]):
+        arr_counts["inner_tracks"] = np.array([], dtype=np.int64)
     arr_counts["dt_csc"] = arr_counts["dt"] + arr_counts["csc"]
     arr_counts["segments"] = arr_counts["dt_csc"] + arr_counts["gem_seg"]
     arr_counts["hits"] = arr_counts["rpc"] + arr_counts["gem_hit"]
@@ -205,7 +221,7 @@ def bins_for(*arrays: np.ndarray) -> tuple[int, float, float]:
     if top <= 0:
         return 25, 0, 1
     scale = 10 ** np.floor(np.log10(top))
-    edge = next(x for x in (1, 2, 2.5, 5, 10) if top <= x * scale)
+    edge = next(x for x in (1, 1.2, 1.5, 2, 2.5, 5, 10) if top <= x * scale)
     return 25, 0, edge * scale
 
 
@@ -225,6 +241,22 @@ def save_hist(output: Path, items, xlabel: str, title: str, com: float, data: bo
     print(output)
 
 
+def load_cmssw_inner_tracks(dataset_tag: str) -> np.ndarray:
+    """Fallback loader for unfiltered generalTracks counts from Stage 08 CMSSW run logs."""
+    from studies.benchmark import read_event_tracks
+    from studies.paths import STAGE_DIRS
+
+    ds_dir = STAGE_DIRS["08_eval_cmssw"] / dataset_tag
+    if not ds_dir.is_dir():
+        return np.array([], dtype=np.int64)
+    best: np.ndarray = np.array([], dtype=np.int64)
+    for log_path in sorted(ds_dir.glob("*/runs/cpu_filter/run.log")):
+        tot, _ = read_event_tracks(log_path)
+        if len(tot) > len(best):
+            best = np.asarray(list(tot.values()), dtype=np.int64)
+    return best
+
+
 def save_map(output: Path, counts: np.ndarray, com: float, kind: str,
              data: bool = False, cms_label: str = "Private Work") -> None:
     if counts.sum() == 0:
@@ -232,14 +264,16 @@ def save_map(output: Path, counts: np.ndarray, com: float, kind: str,
     density = counts / (counts.sum() * np.diff(PT_EDGES)[0] * np.diff(ETA_EDGES)[0])
     maximum = float(density.max())
     fig, ax = new_figure("single_cbar")
-    image = ax.pcolormesh(PT_EDGES, ETA_EDGES, np.ma.masked_equal(density.T, 0),
+    # counts/density has shape (n_pt, n_eta) -> x = eta (ETA_EDGES), y = pT (PT_EDGES)
+    image = ax.pcolormesh(ETA_EDGES, PT_EDGES, np.ma.masked_equal(density, 0),
                           cmap="viridis", vmin=0, vmax=maximum, shading="auto")
     label = {
-        "tracks": "Tracker Track",
+        "tracks": "Good Track",
+        "good_tracks": "Good Track",
         "tracker_muons": "Tracker Muon",
         "truth_matched": "Truth-Matched Track",
     }[kind]
-    ax.set(xlim=(0, 10), ylim=(-3, 3), xlabel=rf"{label} $p_T$ [GeV]", ylabel=rf"{label} $\eta$")
+    ax.set(xlim=(-3, 3), ylim=(0, 10), xlabel=rf"{label} $\eta$", ylabel=rf"{label} $p_T$ [GeV]")
     apply_cms_label(ax, cms_label, data=data, com=com)
     color_scale(ax, image, "Normalized")
     save_figure(fig, output)
@@ -262,17 +296,24 @@ def plot_dataset_sample(
     counts_dir.mkdir(parents=True, exist_ok=True)
     kin_dir.mkdir(parents=True, exist_ok=True)
     red = "#e43d42"
-    objects = [("tracks", "Tracker Tracks", "C0"), ("tracker_muons", "Tracker Muons", red)]
+    good_key = "good_tracks" if "good_tracks" in counts else "tracks"
+    objects: list[tuple[str, str, str, str]] = [
+        (good_key, "good_tracks", "Good Tracks", "C0"),
+        ("tracker_muons", "tracker_muons", "Tracker Muons", red),
+    ]
+    if len(counts.get("inner_tracks", ())) > 0:
+        objects.insert(0, ("inner_tracks", "inner_tracks", "Inner Tracks", "C0"))
     has_matched = len(counts.get("matched_muons", ())) > 0
     has_tp = len(counts.get("truth_muons", ())) > 0
     if has_matched:
-        objects.append(("matched_muons", "Matched Muons", "C2"))
+        objects.append(("matched_muons", "matched_muons", "Matched Muons", "C2"))
     if has_tp:
-        objects.append(("truth_muons", "Truth Muons", red))
-    for key, label, color in objects:
-        bins = (3, -0.5, 2.5) if key in ("matched_muons", "truth_muons") else None
-        save_hist(counts_dir / f"{key}.png", [(counts[key], label, color)],
+        objects.append(("truth_muons", "truth_muons", "Truth Muons", red))
+    for src_key, fname, label, color in objects:
+        bins = (3, -0.5, 2.5) if src_key in ("matched_muons", "truth_muons") else None
+        save_hist(counts_dir / f"{fname}.png", [(counts[src_key], label, color)],
                   "Number of Objects", title, com, data, bins, cms_label=cms_label)
+    (counts_dir / "tracks.png").unlink(missing_ok=True)
     for filename, xlabel, items in (
         ("segments", "Number of Segments", [("dt", "DT", "C0"), ("csc", "CSC", "C1"),
                                             ("gem_seg", "GEM", "C2"), ("segments", "All Segments", "C3")]),
@@ -285,10 +326,14 @@ def plot_dataset_sample(
         save_hist(counts_dir / f"{filename}.png",
                   [(counts[key], label, color) for key, label, color in items],
                   xlabel, title, com, data, cms_label=cms_label)
+    kin_name = {"tracks": "good_tracks", "good_tracks": "good_tracks",
+                "tracker_muons": "tracker_muons", "truth_matched": "truth_matched"}
     for key, image in maps.items():
         if key != "truth_matched" or has_matched or truth:
-            save_map(kin_dir / f"{key}_pt_eta.png", image, com, key,
+            save_map(kin_dir / f"{kin_name[key]}_eta_pt.png", image, com, key,
                      data=data, cms_label=cms_label)
+    for stale in ("tracks_pt_eta.png", "tracker_muons_pt_eta.png", "truth_matched_pt_eta.png"):
+        (kin_dir / stale).unlink(missing_ok=True)
 
 
 def plot_prop_targets(

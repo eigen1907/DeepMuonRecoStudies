@@ -305,9 +305,10 @@ def _map_plot(h, base, selected, xmax, label, output: Path, name: str,
     cmap = plt.get_cmap("plasma" if invert or label == "Fake Rate" else "viridis").copy()
     cmap.set_bad("white")
     fig, ax = new_figure("single_cbar")
-    image = ax.pcolormesh(pt_edges, eta_edges, np.ma.masked_invalid(rate.T),
+    # rate has shape (n_pt, n_eta) -> x = eta (eta_edges), y = pT (pt_edges)
+    image = ax.pcolormesh(eta_edges, pt_edges, np.ma.masked_invalid(rate),
                           cmap=cmap, vmin=0, vmax=1, shading="auto")
-    ax.set(xlim=(0, xmax), ylim=(-3, 3), xlabel=r"Tracker Track $p_T$ [GeV]", ylabel=r"Tracker Track $\eta$")
+    ax.set(xlim=(-3, 3), ylim=(0, xmax), xlabel=r"Tracker Track $\eta$", ylabel=r"Tracker Track $p_T$ [GeV]")
     color_scale(ax, image, label, np.linspace(0, 1, 6))
     _save(ax, name, output, com, cms_label)
 

@@ -7,7 +7,7 @@ import argparse
 from pathlib import Path
 
 from studies.config import infer_dataset_name, load_config
-from studies.eval_dataset import plot_dataset_sample, plot_prop_targets, read_sample
+from studies.eval_dataset import load_cmssw_inner_tracks, plot_dataset_sample, plot_prop_targets, read_sample
 from studies.h5_io import stage_h5_to_local
 from studies.paths import DEFAULT_TEST_H5, STAGE_DIRS
 from studies.plot_style import format_cms_llabel
@@ -27,6 +27,8 @@ def main() -> None:
                         help="CMS plot label (e.g. 'Private Work', 'Simulation Preliminary')")
     parser.add_argument("--prop-only", action="store_true",
                         help="Only draw 03_prop_targets/ plots without re-scanning full counts/kinematics")
+    parser.add_argument("--skip-prop", action="store_true",
+                        help="Skip 03_prop_targets/ plots (only draw 01_counts/ and 02_kinematics/)")
     parser.add_argument("--prop-max-events", type=int, default=3000,
                         help="Max events sampled for 03_prop_targets/ plots")
     args = parser.parse_args()
@@ -53,6 +55,11 @@ def main() -> None:
 
     if not args.prop_only:
         counts, maps, truth = read_sample(staged_h5)
+        if len(counts.get("inner_tracks", ())) == 0:
+            cmssw_inner = load_cmssw_inner_tracks(tag)
+            if len(cmssw_inner) > 0:
+                print(f"Loaded {len(cmssw_inner):,} unfiltered Inner Track event counts from Stage 08 CMSSW log ({tag})")
+                counts["inner_tracks"] = cmssw_inner
         plot_dataset_sample(
             counts=counts,
             maps=maps,
@@ -63,15 +70,16 @@ def main() -> None:
             com=com,
             cms_label=cms_label,
         )
-    plot_prop_targets(
-        staged_h5,
-        output_dir,
-        data=is_data,
-        title=title,
-        com=com,
-        cms_label=cms_label,
-        max_events=args.prop_max_events,
-    )
+    if not args.skip_prop:
+        plot_prop_targets(
+            staged_h5,
+            output_dir,
+            data=is_data,
+            title=title,
+            com=com,
+            cms_label=cms_label,
+            max_events=args.prop_max_events,
+        )
 
 
 if __name__ == "__main__":

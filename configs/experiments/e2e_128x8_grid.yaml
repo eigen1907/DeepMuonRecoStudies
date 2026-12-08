@@ -1,0 +1,71 @@
+# End-to-End 2-Stage Training:
+#   Frozen Stage 1 Propagator `prop-resmlp-128x8` (22-dim eta-Fourier {1..16} + Split 2-Head)
+#   + Stage 2 DeepSets Arbitration Matcher (`deepsets_max`, Global Max) `(K, D, h) in {32, 64, 128}` (16 epochs).
+# Produces Stage 04 checkpoints, Stage 05 val/test CSR scores, Stage 06 official CMS plots,
+# and Stage 07 single-pass CMSSW ONNX (opset 17, IR <= 8) + working_points.json.
+
+family: propagator
+description: "Post-match prop-resmlp-128x8 + DeepSets Arbitration Matcher {32, 64, 128} (16 ep, Global Max)"
+
+condor:
+  flavour: workday
+  min_gpu_cc: "7.0"
+  cpus: 4
+  memory: 16GB
+  disk: 175GB
+
+matchers:
+  - name: arb-mlp-32
+    k_cand: 32
+    emb_dim: 32
+    hidden_dim: 32
+    dropout: 0.0
+    pos_weight: 50.0
+    focal_gamma: 2.0
+    lr: 2.5e-3
+    epochs: 16
+    batch_evs: 32
+    weight_decay: 1.0e-4
+
+  - name: arb-mlp-64
+    k_cand: 64
+    emb_dim: 64
+    hidden_dim: 64
+    dropout: 0.0
+    pos_weight: 50.0
+    focal_gamma: 2.0
+    lr: 2.0e-3
+    epochs: 16
+    batch_evs: 32
+    weight_decay: 1.0e-4
+
+  - name: arb-mlp-128
+    k_cand: 128
+    emb_dim: 128
+    hidden_dim: 128
+    dropout: 0.0
+    pos_weight: 50.0
+    focal_gamma: 2.0
+    lr: 1.5e-3
+    epochs: 16
+    batch_evs: 32
+    weight_decay: 1.0e-4
+
+runs:
+  post-match-32-prop-128x8:
+    note: "Post-match prop-resmlp-128x8 + DeepSets Arbitration Matcher (K=32, D=32, h=32, 16 ep)"
+    arch: resmlp
+    resume_prop: "${eos_out}/04_model/phase2-mc/prop-resmlp-128x8/propagator.pt"
+    matcher_presets: [arb-mlp-32]
+
+  post-match-64-prop-128x8:
+    note: "Post-match prop-resmlp-128x8 + DeepSets Arbitration Matcher (K=64, D=64, h=64, 16 ep)"
+    arch: resmlp
+    resume_prop: "${eos_out}/04_model/phase2-mc/prop-resmlp-128x8/propagator.pt"
+    matcher_presets: [arb-mlp-64]
+
+  post-match-128-prop-128x8:
+    note: "Post-match prop-resmlp-128x8 + DeepSets Arbitration Matcher (K=128, D=128, h=128, 16 ep)"
+    arch: resmlp
+    resume_prop: "${eos_out}/04_model/phase2-mc/prop-resmlp-128x8/propagator.pt"
+    matcher_presets: [arb-mlp-128]

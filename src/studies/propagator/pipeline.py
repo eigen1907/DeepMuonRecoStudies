@@ -1354,7 +1354,13 @@ def main() -> int:
         to_export.append(("topk2d", None, (topk_bundle[0], topk_bundle[1]), topk_bundle[2]))
 
     for m_name, m_ckpt, (va_sc, te_sc), m_res in to_export:
-        tag = args.run_name if args.run_name.endswith(f"-match-{m_name}") else f"{args.run_name}-match-{m_name}"
+        if m_name != "topk2d" and (
+            args.run_name.endswith(f"-match-{m_name}")
+            or args.run_name.startswith(("pre-match-", "post-match-"))
+        ):
+            tag = args.run_name
+        else:
+            tag = f"{args.run_name}-match-{m_name}"
         if args.out_pred_dir is not None:
             pdir = args.out_pred_dir / tag
             write_csr_predictions(pdir / "val.h5", va_sc, va_off, val_h5, tag)

@@ -14,6 +14,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import sys
 
 import matplotlib
@@ -53,14 +54,37 @@ ROC_BINS = np.linspace(0.0, 1.0, 100_001, dtype=np.float64)
 PT_EDGES = np.linspace(0.0, 100.0, 21, dtype=np.float64)
 
 
-def _default_label(run_key: str) -> str:
+def _format_model_label(model: str) -> str:
+    """Format canonical pre/post matcher run names into compact legend labels."""
+    m = re.fullmatch(r"pre-match-(\d+)-prop-(.+)", model)
+    if m:
+        prop = "CMSSW" if m.group(2).lower() == "cmssw" else m.group(2)
+        return f"pre-m{m.group(1)}-p{prop}"
+    m = re.fullmatch(r"post-match-(\d+)-prop-(.+)", model)
+    if m:
+        return f"post-m{m.group(1)}-p{m.group(2)}"
+    m = re.fullmatch(r"prop-oracle-match-arb-mlp-(\d+)", model)
+    if m:
+        return f"pre-m{m.group(1)}-pCMSSW"
+    m = re.fullmatch(r"prop-resmlp-(.+)-match-arb-mlp-(\d+)", model)
+    if m:
+        return f"post-m{m.group(2)}-p{m.group(1)}"
+    if model.lower() == "lca":
+        return "LCA"
+    return model
+
+
+def _default_label(run_key: str, *, include_dataset: bool = True) -> str:
     ds, model = run_key.split("/", 1) if "/" in run_key else ("phase2-mc", run_key)
+    short = _format_model_label(model)
+    if not include_dataset:
+        return short
     ds_map = {
         "phase2-mc": "Phase 2 MC",
         "run3-mc": "Run 3 MC",
         "run3-data": "Run 3 Data",
     }
-    return f"{ds_map.get(ds, ds)} ({model})"
+    return f"{ds_map.get(ds, ds)} ({short})"
 
 
 def _resolve_run_data(run_key: str, eval_dataset: str | None = None) -> tuple[str, Path, Path, Path, Path]:
@@ -365,8 +389,13 @@ def main() -> int:
     if args.datasets is not None and len(args.datasets) != len(args.runs):
         raise SystemExit("--datasets must have the same length as --runs")
 
-    labels = args.labels or [_default_label(rk) for rk in args.runs]
     eval_datasets = args.datasets or [None] * len(args.runs)
+    resolved_ds = {
+        ds or (rk.split("/", 1)[0] if "/" in rk else "phase2-mc")
+        for rk, ds in zip(args.runs, eval_datasets)
+    }
+    include_ds = len(resolved_ds) > 1
+    labels = args.labels or [_default_label(rk, include_dataset=include_ds) for rk in args.runs]
 
     entries = [
         _evaluate_run(rk, lbl, ds, local_cache=args.local_cache)

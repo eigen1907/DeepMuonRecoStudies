@@ -52,20 +52,20 @@ matchers:
     weight_decay: 1.0e-4
 
 runs:
-  prop-resmlp-128x4-match-arb-mlp-32:
-    note: "E2E prop-resmlp-128x4 + DeepSets Arbitration Matcher (K=32, D=32, h=32)"
+  post-match-32-prop-128x4:
+    note: "Post-match prop-resmlp-128x4 + DeepSets Arbitration Matcher (K=32, D=32, h=32)"
     arch: resmlp
     resume_prop: "${eos_out}/04_model/phase2-mc/prop-resmlp-128x4/propagator.pt"
     matcher_presets: [arb-mlp-32]
 
-  prop-resmlp-128x4-match-arb-mlp-64:
-    note: "E2E prop-resmlp-128x4 + DeepSets Arbitration Matcher (K=64, D=64, h=64)"
+  post-match-64-prop-128x4:
+    note: "Post-match prop-resmlp-128x4 + DeepSets Arbitration Matcher (K=64, D=64, h=64)"
     arch: resmlp
     resume_prop: "${eos_out}/04_model/phase2-mc/prop-resmlp-128x4/propagator.pt"
     matcher_presets: [arb-mlp-64]
 
-  prop-resmlp-128x4-match-arb-mlp-128:
-    note: "E2E prop-resmlp-128x4 + DeepSets Arbitration Matcher (K=128, D=128, h=128)"
+  post-match-128-prop-128x4:
+    note: "Post-match prop-resmlp-128x4 + DeepSets Arbitration Matcher (K=128, D=128, h=128)"
     arch: resmlp
     resume_prop: "${eos_out}/04_model/phase2-mc/prop-resmlp-128x4/propagator.pt"
     matcher_presets: [arb-mlp-128]

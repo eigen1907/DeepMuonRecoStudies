@@ -311,7 +311,7 @@ def _fmt_auroc(val: float) -> str:
 
 
 def _save_cms(ax, path: Path, com: float, llabel: str) -> None:
-    apply_cms_label(ax, llabel, data=False, com=com, fontsize=21)
+    apply_cms_label(ax, llabel, data=False, com=com, fontsize=20)
     save_figure(ax.figure, path)
 
 
@@ -371,7 +371,7 @@ def render_loss_curve(
         print("No training loss logs found; skipping loss_curve.png")
         return None
 
-    fig, ax = new_figure("single")
+    fig, ax = new_figure("square")
     n_models = len(run_keys)
     max_ep = 1
     ymin = 1.0
@@ -418,25 +418,32 @@ def render_loss_curve(
 
     ax.set_xlabel("Epoch")
     ax.set_ylabel("Multi-Task Propagation Loss")
+    ax.tick_params(axis="both", which="major", labelsize=17)
     ax.grid(True, which="both", alpha=0.16)
 
     leg_models = ax.legend(
         handles=model_handles,
         loc="upper right",
-        bbox_to_anchor=(0.985, 0.985),
+        bbox_to_anchor=(0.98, 0.985),
         frameon=False,
-        fontsize=14,
+        alignment="center",
+        fontsize=15.5,
         title=legend_title,
-        title_fontsize=15,
+        title_fontsize=17,
+        handlelength=1.8,
     )
+    leg_models._legend_box.align = "center"
+    leg_models.get_title().set_multialignment("center")
     ax.add_artist(leg_models)
+    style_y = max(0.50, 0.905 - 0.072 * len(model_handles))
     ax.legend(
         handles=style_handles,
         loc="upper right",
-        bbox_to_anchor=(0.985, 0.67),
+        bbox_to_anchor=(0.98, style_y),
         ncol=2,
         frameon=False,
-        fontsize=14,
+        fontsize=15.5,
+        handlelength=1.8,
     )
     _save_cms(ax, out_dir / "loss_curve.png", com, cms_llabel)
     return loss_summary
@@ -698,7 +705,7 @@ def render_comparison_plots(
     com: float,
     legend_title: str,
     cms_llabel: str,
-    delta_r_stat: str = "median",
+    delta_r_stat: str = "none",
 ) -> None:
     """Render clean CMS single-panel multi-model comparison histograms directly into out_dir."""
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -711,7 +718,7 @@ def render_comparison_plots(
         lo, hi = float(edges[0]), float(edges[-1])
         one_sided = bool(sp.get("one_sided"))
 
-        fig, ax = new_figure("single")
+        fig, ax = new_figure("square")
         ymax = 1e-4
 
         for mi in range(n_models):
@@ -724,10 +731,13 @@ def render_comparison_plots(
             col = SERIES_COLORS[mi % len(SERIES_COLORS)]
             lw = 2.6 if mi == n_models - 1 else 2.2
             if one_sided:
-                c_val = res["stats"][mi][k]["mean" if delta_r_stat == "mean" else "median"]
-                c_tag = "mean" if delta_r_stat == "mean" else "med"
                 p99 = res["stats"][mi][k]["p99"]
-                lbl = rf"{labels[mi]}  ({c_tag} = ${_fmt_val(c_val, sp['unit'])}$, p99 = ${_fmt_val(p99, sp['unit'])}$)"
+                if delta_r_stat in ("median", "mean"):
+                    c_val = res["stats"][mi][k][delta_r_stat]
+                    c_tag = "mean" if delta_r_stat == "mean" else "med"
+                    lbl = rf"{labels[mi]}  ({c_tag} = ${_fmt_val(c_val, sp['unit'])}$, p99 = ${_fmt_val(p99, sp['unit'])}$)"
+                else:
+                    lbl = rf"{labels[mi]}  (p99 = ${_fmt_val(p99, sp['unit'])}$)"
             else:
                 s68 = res["stats"][mi][k]["sigma68"]
                 lbl = rf"{labels[mi]}  ($\sigma_{{68}} = {_fmt_val(s68, sp['unit'])}$)"
@@ -737,19 +747,26 @@ def render_comparison_plots(
             ax.axvline(0.0, color="0.35", ls=":", lw=1.4, zorder=1)
         ax.set_yscale("log")
         ax.set_xlim(lo, hi)
-        ax.set_ylim(1e-5, ymax * 45.0)
+        top_mult = (60.0 if one_sided else 120.0) * (2.6 ** max(0, n_models - 2))
+        ax.set_ylim(1e-5, ymax * top_mult)
         ax.set_xlabel(sp["xlabel"])
         ax.set_ylabel("Normalized")
+        ax.tick_params(axis="both", which="major", labelsize=17)
         ax.grid(alpha=0.15)
 
         leg_title = f"{legend_title} ({sp['region_tag']})" if sp["region_tag"] else legend_title
-        ax.legend(
-            loc="upper right" if one_sided else "upper left",
+        leg = ax.legend(
+            loc="upper right" if one_sided else "upper center",
+            bbox_to_anchor=(0.98, 0.985) if one_sided else (0.5, 0.985),
             frameon=False,
-            fontsize=14 if one_sided else 15,
+            alignment="center",
+            fontsize=15.5,
             title=leg_title,
-            title_fontsize=15,
+            title_fontsize=17,
+            handlelength=1.8,
         )
+        leg._legend_box.align = "center"
+        leg.get_title().set_multialignment("center")
         _save_cms(ax, out_dir / sp["fname"], com, cms_llabel)
 
     # 12 & 13. Reachability p_reach distribution (both log and linear y-scales)
@@ -759,7 +776,7 @@ def render_comparison_plots(
         Line2D([0], [0], color="0.2", lw=2.4, ls="--", label="Not reached"),
     ]
     for is_log, fname in ((True, "reach_dist.png"), (False, "reach_dist_linear.png")):
-        fig, ax = new_figure("single")
+        fig, ax = new_figure("square")
         ymax = 1e-3
         model_handles = []
         for mi in range(n_models):
@@ -784,36 +801,46 @@ def render_comparison_plots(
         ax.set_xlim(0.0, 1.0)
         if is_log:
             ax.set_yscale("log")
-            ax.set_ylim(1e-5, ymax * 250.0)
+            ax.set_ylim(1e-5, ymax * (450.0 * (3.0 ** max(0, n_models - 3))))
         else:
-            ax.set_ylim(0.0, ymax * 1.40)
+            ax.set_ylim(0.0, ymax * (1.45 + 0.14 * max(0, n_models - 3)))
         ax.set_xlabel(r"Predicted Reachability $p_{\mathrm{reach}}$")
         ax.set_ylabel("Normalized")
+        ax.tick_params(axis="both", which="major", labelsize=17)
         ax.grid(alpha=0.15)
         leg_models = ax.legend(
             handles=model_handles,
             loc="upper center",
-            bbox_to_anchor=(0.5, 0.99),
+            bbox_to_anchor=(0.5, 0.985),
             frameon=False,
-            fontsize=14,
+            alignment="center",
+            fontsize=15.5,
             title=legend_title,
-            title_fontsize=15,
+            title_fontsize=17,
+            handlelength=1.8,
         )
+        leg_models._legend_box.align = "center"
+        leg_models.get_title().set_multialignment("center")
         ax.add_artist(leg_models)
-        ax.legend(
+        style_y = max(0.48, 0.895 - 0.072 * n_models)
+        leg_style = ax.legend(
             handles=style_handles,
             loc="upper center",
-            bbox_to_anchor=(0.5, 0.67),
+            bbox_to_anchor=(0.5, style_y),
             ncol=2,
             frameon=False,
-            fontsize=14,
+            alignment="center",
+            fontsize=15.5,
             title="CMSSW Target",
-            title_fontsize=14,
+            title_fontsize=16.5,
+            handlelength=1.8,
         )
+        leg_style._legend_box.align = "center"
+        leg_style.get_title().set_multialignment("center")
         _save_cms(ax, out_dir / fname, com, cms_llabel)
 
     # 14. Reachability ROC: standard TPR vs FPR (log x-axis)
-    fig, ax = new_figure("single")
+    fig, ax = new_figure("square")
     fpr_min = 1e-4
     ymin_roc = 0.95
     for mi in range(n_models):
@@ -844,14 +871,20 @@ def render_comparison_plots(
     ax.set_ylim(max(0.80, min(0.95, ymin_roc - 0.03)), 1.003)
     ax.set_xlabel("False Positive Rate (Not reached)")
     ax.set_ylabel("True Positive Rate (Reached)")
+    ax.tick_params(axis="both", which="major", labelsize=17)
     ax.grid(True, which="both", alpha=0.18)
-    ax.legend(
+    leg = ax.legend(
         loc="lower right",
+        bbox_to_anchor=(0.98, 0.025),
         frameon=False,
-        fontsize=15,
+        alignment="center",
+        fontsize=15.5,
         title=legend_title,
-        title_fontsize=15,
+        title_fontsize=17,
+        handlelength=1.8,
     )
+    leg._legend_box.align = "center"
+    leg.get_title().set_multialignment("center")
     _save_cms(ax, out_dir / "reach_roc.png", com, cms_llabel)
 
 
@@ -945,7 +978,7 @@ def main() -> int:
     ap.add_argument("--max-events", type=int, default=5000, help="Max test events to evaluate (<=0 for all)")
     ap.add_argument("--nbins", type=int, default=80, help="Histogram bins for residual overlays")
     ap.add_argument("--phi-unit", choices=("rad", "mrad"), default="rad", help="Unit for delta_phi x-axis")
-    ap.add_argument("--delta-r-stat", choices=("median", "mean"), default="median", help="Central stat shown on Delta R plots")
+    ap.add_argument("--delta-r-stat", choices=("none", "median", "mean"), default="none", help="Optional central stat shown alongside p99 on Delta R plots (default: none)")
     ap.add_argument("--title", default="Muon Gun Simulation", help="Legend title (matches 06_eval_model/compare.py)")
     ap.add_argument("--cms-label", default="Private Work", help="CMS suffix (auto-prefixed with Phase 2 Simulation for phase2 datasets)")
     ap.add_argument("--cms-llabel", default=None, help="Explicit full CMS llabel override")

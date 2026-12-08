@@ -71,7 +71,7 @@ if meta_p.is_file():
     if d.get("arch") or d.get("matcher") == "deepsets_station":
         print(1)
         sys.exit(0)
-print(1 if "/prop-" in f"/{rk}" else 0)
+print(1 if ("/prop-" in f"/{rk}" or "-prop-" in rk) else 0)
 PY
   )
 fi

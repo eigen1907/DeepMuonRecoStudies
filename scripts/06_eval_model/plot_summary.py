@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import re
 
 import matplotlib
 
@@ -24,6 +25,25 @@ from studies.paths import STAGE_DIRS, stage_run_dir
 from studies.plot_style import new_figure, save_figure
 
 plt.style.use(hep.style.CMS)
+
+
+def _short_label(name: str) -> str:
+    m = re.fullmatch(r"pre-match-(\d+)-prop-(.+)", name)
+    if m:
+        prop = "CMSSW" if m.group(2).lower() == "cmssw" else m.group(2)
+        return f"pre-m{m.group(1)}-p{prop}"
+    m = re.fullmatch(r"post-match-(\d+)-prop-(.+)", name)
+    if m:
+        return f"post-m{m.group(1)}-p{m.group(2)}"
+    m = re.fullmatch(r"prop-oracle-match-arb-mlp-(\d+)", name)
+    if m:
+        return f"pre-m{m.group(1)}-pCMSSW"
+    m = re.fullmatch(r"prop-resmlp-(.+)-match-arb-mlp-(\d+)", name)
+    if m:
+        return f"post-m{m.group(2)}-p{m.group(1)}"
+    if name.lower() == "lca":
+        return "LCA"
+    return name
 
 
 def _mod_ms(res_path: Path, label: str) -> float | None:
@@ -81,6 +101,7 @@ def collect_rows(dataset: str, eval_tag: str) -> tuple[float | None, list[dict]]
         rows.append(
             {
                 "model": name,
+                "label": _short_label(name),
                 "auroc": round(float(auroc), 5) if auroc is not None else None,
                 "tnr999_pct": round(float(tnr999), 2) if tnr999 is not None else None,
                 "onnx_kb": round(float(size_kb), 1) if size_kb is not None else None,
@@ -114,15 +135,15 @@ def make_summary_plot(baseline_ms: float | None, rows: list[dict], out_dir: Path
         sz = max(80.0, min(650.0, (r["onnx_kb"] or 1000.0) * 0.14))
         ax1.scatter(r["cmssw_total_ms"], r["tnr999_pct"], s=sz, color=c, alpha=0.85, edgecolors="k", lw=1.0)
         ax1.annotate(
-            r["model"],
+            r.get("label", r["model"]),
             (r["cmssw_total_ms"], r["tnr999_pct"]),
             textcoords="offset points",
             xytext=(7, 5),
-            fontsize=10.5,
+            fontsize=11,
         )
     if baseline_ms is not None:
         ax1.axvline(baseline_ms, color="#e53e3e", ls="--", lw=1.6, label=f"CMSSW baseline ({baseline_ms:.0f} ms/evt)")
-        ax1.legend(fontsize=11.5, loc="lower left")
+        ax1.legend(fontsize=11.5, loc="center right")
     ax1.set_xlabel("CMSSW Total CPU Time [ms / evt]", fontsize=15)
     ax1.set_ylabel("Background Rejection @ TPR=99.9% [%]", fontsize=15)
     ax1.set_title("Speed–Accuracy Pareto Frontier (bubble = ONNX KB)", fontsize=14)
@@ -131,7 +152,7 @@ def make_summary_plot(baseline_ms: float | None, rows: list[dict], out_dir: Path
 
     # Right: Stacked CMSSW CPU breakdown sorted by total ms
     ordered = sorted(rows, key=lambda x: x["cmssw_total_ms"], reverse=True)
-    y_labels = [r["model"] for r in ordered]
+    y_labels = [r.get("label", r["model"]) for r in ordered]
     mu_vals = [r["cmssw_muons1stStep_ms"] for r in ordered]
     ox_vals = [r["cmssw_muonIdONNX_ms"] for r in ordered]
     if baseline_ms is not None:

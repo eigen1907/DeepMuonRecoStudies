@@ -645,7 +645,7 @@ def plot_single_propagator(
     ax.set_xlabel(r"Predicted Reachability $p_{\mathrm{reach}}$")
     ax.set_ylabel("Normalized")
     ax.grid(alpha=0.15)
-    ax.legend(loc="upper center", frameon=False, fontsize=16, title=f"{sample_label}  ({run_label})", title_fontsize=16)
+    ax.legend(loc="upper center", frameon=False, fontsize=15.5, title=f"{sample_label}  ({run_label})", title_fontsize=17)
     _save_cms(ax, res_dir / "reach.png", com, cms_label)
 
     # 2..10. Nine continuous variable residuals (NO np.clip spikes, generous top headroom!)
@@ -679,7 +679,7 @@ def plot_single_propagator(
         ax.set_xlabel(xlabel)
         ax.set_ylabel("Normalized")
         ax.grid(alpha=0.15)
-        ax.legend(loc="upper left", frameon=False, fontsize=15, title=f"{sample_label}  ({run_label})", title_fontsize=15)
+        ax.legend(loc="upper left", frameon=False, fontsize=15.5, title=f"{sample_label}  ({run_label})", title_fontsize=17)
         _save_cms(ax, res_dir / fname, com, cms_label)
 
     # 11..13. Non-negative magnitude histograms: 3D distance [cm] + CMS Delta R(eta, phi)
@@ -696,15 +696,15 @@ def plot_single_propagator(
                 pos_vals = h_all[h_all > 0]
                 ymin = min(ymin, float(pos_vals.min()) * 0.5)
             ax.stairs(h_all, bins, fill=True, color=CMS_GRAY, alpha=0.28, edgecolor="0.45", lw=1.4,
-                      label=f"All tracks (med = {np.median(a_all):.3g}, p95 = {np.quantile(a_all, 0.95):.3g})")
+                      label=f"All tracks (p95 = {np.quantile(a_all, 0.95):.3g})")
         if len(a_mu):
             h_mu, _ = np.histogram(a_mu, bins=bins, range=(lo, hi), density=True)
             if h_mu.max() > 0:
                 ymax = max(ymax, float(h_mu.max()))
             ax.stairs(
                 h_mu, bins, color=CMS_RED, lw=2.5,
-                label=(rf"Truth $\mu$ (med = {np.median(a_mu):.3g}, "
-                       rf"p68 = {np.quantile(a_mu, 0.68):.3g}, p95 = {np.quantile(a_mu, 0.95):.3g})"),
+                label=(rf"Truth $\mu$ (p68 = {np.quantile(a_mu, 0.68):.3g}, "
+                       rf"p95 = {np.quantile(a_mu, 0.95):.3g})"),
             )
         ax.set_yscale("log")
         ax.set_xlim(lo, hi)
@@ -712,7 +712,7 @@ def plot_single_propagator(
         ax.set_xlabel(xlabel)
         ax.set_ylabel("Normalized")
         ax.grid(alpha=0.15)
-        ax.legend(loc="upper right", frameon=False, fontsize=15, title=f"{sample_label}  ({run_label})", title_fontsize=15)
+        ax.legend(loc="upper right", frameon=False, fontsize=15.5, title=f"{sample_label}  ({run_label})", title_fontsize=17)
         _save_cms(ax, res_dir / fname, com, cms_label)
 
     # =========================================================================
@@ -739,7 +739,7 @@ def plot_single_propagator(
         ax.set_ylabel(f"Neural Pred {label}")
         ax.grid(alpha=0.15)
         r_corr = float(np.corrcoef(t_v, p_v)[0, 1]) if len(t_v) > 10 else float("nan")
-        ax.legend(loc="upper left", frameon=False, fontsize=17, title=f"{run_label}  (r = {r_corr:.4f})", title_fontsize=16)
+        ax.legend(loc="upper left", frameon=False, fontsize=15.5, title=f"{run_label}  (r = {r_corr:.4f})", title_fontsize=17)
         cbar = fig.colorbar(im, ax=ax, pad=0.03, fraction=0.046)
         cbar.set_label("Tracks / bin", fontsize=20)
         cbar.ax.tick_params(labelsize=16)
@@ -767,7 +767,7 @@ def plot_single_propagator(
         ax.set_ylim(min(vals_pos) * 0.5, max(vals_pos) * 18.0)
     ax.set_ylabel(r"Truth $\mu$ Position Error [cm]")
     ax.grid(True, axis="y", alpha=0.15)
-    ax.legend(loc="upper right", frameon=False, fontsize=16, title=f"{sample_label}  ({run_label})", title_fontsize=16)
+    ax.legend(loc="upper right", frameon=False, fontsize=15.5, title=f"{sample_label}  ({run_label})", title_fontsize=17)
     _save_cms(ax, det_dir / "station_position.png", com, cms_label)
 
     # 2. Per-station angular accuracy
@@ -785,7 +785,7 @@ def plot_single_propagator(
         ax.set_ylim(min(vals_ang) * 0.5, max(vals_ang) * 12.0)
     ax.set_ylabel(r"Direction Error $\Delta\theta$ [mrad]")
     ax.grid(True, axis="y", alpha=0.15)
-    ax.legend(loc="upper right", frameon=False, fontsize=16, title=f"{sample_label}  ({run_label})", title_fontsize=16)
+    ax.legend(loc="upper right", frameon=False, fontsize=15.5, title=f"{sample_label}  ({run_label})", title_fontsize=17)
     _save_cms(ax, det_dir / "station_direction.png", com, cms_label)
 
     # 3. 2D (|eta|, pT) median 3D error map
@@ -824,7 +824,7 @@ def plot_single_propagator(
     ax.set_xlabel(r"Tracker Muon $p_T$ [GeV]")
     ax.set_ylabel("3D Propagation Error [cm]")
     ax.grid(True, which="both", alpha=0.15)
-    ax.legend(loc="upper right", frameon=False, fontsize=16, title=f"{sample_label}  ({run_label})", title_fontsize=16)
+    ax.legend(loc="upper right", frameon=False, fontsize=15.5, title=f"{sample_label}  ({run_label})", title_fontsize=17)
     _save_cms(ax, det_dir / "err_vs_pt.png", com, cms_label)
 
     # 5. Real Event Display — TWO separate clean (10, 8) plots (x-y and z-r)
@@ -859,7 +859,7 @@ def plot_single_propagator(
         ax.set_ylim(-820, 820)
         ax.set_xlabel("x [cm]")
         ax.set_ylabel("y [cm]")
-        ax.legend(loc="upper left", frameon=False, fontsize=16, title=f"Event #{ed['event_idx']} ({run_label})", title_fontsize=15)
+        ax.legend(loc="upper left", frameon=False, fontsize=15.5, title=f"Event #{ed['event_idx']} ({run_label})", title_fontsize=17)
         _save_cms(ax, det_dir / "event_xy.png", com, cms_label)
 
         # 5b. Longitudinal z-r view
@@ -889,7 +889,7 @@ def plot_single_propagator(
         ax.set_ylim(0, 880)
         ax.set_xlabel("z [cm]")
         ax.set_ylabel("r [cm]")
-        ax.legend(loc="upper center", frameon=False, fontsize=14, ncol=2)
+        ax.legend(loc="upper center", frameon=False, fontsize=15.5, ncol=2)
         _save_cms(ax, det_dir / "event_zr.png", com, cms_label)
 
     (out_dir / "prop_metrics.json").write_text(json.dumps(metrics, indent=2) + "\n")
@@ -924,7 +924,7 @@ def plot_grid_summary(
     ax.set_xlabel("Propagator 1-Thread CPU Latency [ms / event]")
     ax.set_ylabel(r"Truth $\mu$ 3D Error [cm]")
     ax.grid(True, which="both", alpha=0.15)
-    ax.legend(loc="upper right", frameon=False, fontsize=17)
+    ax.legend(loc="upper right", frameon=False, fontsize=15.5)
     _save_cms(ax, out_dir / "pareto_error.png", com, cms_label)
 
     # 2. Pareto: CPU ms vs zero-param TopK-2D TNR@99.9%
@@ -1001,7 +1001,7 @@ def plot_grid_summary(
         ax.set_xlabel(xlabel)
         ax.set_ylabel("Normalized")
         ax.grid(alpha=0.15)
-        ax.legend(loc="upper right", frameon=False, fontsize=14, ncol=2)
+        ax.legend(loc="upper right", frameon=False, fontsize=15.5, ncol=2)
         _save_cms(ax, out_dir / fname, com, cms_label)
 
     # 5. Station-by-station median comparison across grid models
@@ -1021,7 +1021,7 @@ def plot_grid_summary(
         ax.set_ylim(min(vals_all) * 0.5, max(vals_all) * 12.0)
     ax.set_ylabel(r"Truth $\mu$ Median 3D Error [cm]")
     ax.grid(True, axis="y", alpha=0.15)
-    ax.legend(loc="upper right", frameon=False, fontsize=14, ncol=2)
+    ax.legend(loc="upper right", frameon=False, fontsize=15.5, ncol=2)
     _save_cms(ax, out_dir / "overlay_stations.png", com, cms_label)
 
     (out_dir / "prop_grid_summary.json").write_text(json.dumps(records, indent=2) + "\n")

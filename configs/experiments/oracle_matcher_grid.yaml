@@ -51,17 +51,17 @@ matchers:
     weight_decay: 1.0e-4
 
 runs:
-  prop-oracle-match-arb-mlp-32:
-    note: "Oracle DeepSets Arbitration Matcher (K=32, D=32, h=32)"
+  pre-match-32-prop-cmssw:
+    note: "Pre-match DeepSets Arbitration Matcher (K=32, D=32, h=32) on CMSSW true prop"
     oracle_prop: true
     matcher_presets: [arb-mlp-32]
 
-  prop-oracle-match-arb-mlp-64:
-    note: "Oracle DeepSets Arbitration Matcher (K=64, D=64, h=64)"
+  pre-match-64-prop-cmssw:
+    note: "Pre-match DeepSets Arbitration Matcher (K=64, D=64, h=64) on CMSSW true prop"
     oracle_prop: true
     matcher_presets: [arb-mlp-64]
 
-  prop-oracle-match-arb-mlp-128:
-    note: "Oracle DeepSets Arbitration Matcher (K=128, D=128, h=128)"
+  pre-match-128-prop-cmssw:
+    note: "Pre-match DeepSets Arbitration Matcher (K=128, D=128, h=128) on CMSSW true prop"
     oracle_prop: true
     matcher_presets: [arb-mlp-128]

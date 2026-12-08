@@ -203,6 +203,7 @@ def plot_roc_comparison(
     xmin: float = 0.970,
     ymin: float | None = None,
     roc_wps: tuple[float, ...] = (0.99, 0.999),
+    filename: str = "roc_comparison.png",
 ) -> None:
     fig, ax = new_figure("square")
 
@@ -239,9 +240,13 @@ def plot_roc_comparison(
     )
     ax.tick_params(axis="both", which="major", labelsize=17)
     full_title = f"{legend_title}\n{model_name}" if model_name else legend_title
+    # If a low WP horizontal guide (e.g. Zero-Shot R@99.9 ~ 0.15) crosses the lower-left corner,
+    # shift the legend into the clean middle-left band so it never collides with dotted guides.
+    low_guides = [r for r in r_vals_for_ylim if r < ymin + 0.26 * (1.0 - ymin)]
+    leg_loc, leg_anchor = ("center left", (0.02, 0.48)) if low_guides else ("lower left", (0.02, 0.025))
     leg = ax.legend(
-        loc="lower left",
-        bbox_to_anchor=(0.02, 0.025),
+        loc=leg_loc,
+        bbox_to_anchor=leg_anchor,
         frameon=False,
         alignment="center",
         fontsize=15.5,
@@ -253,7 +258,7 @@ def plot_roc_comparison(
     leg.get_title().set_multialignment("center")
     _apply_cms_label(ax, cms_label, com)
 
-    out_file = save_figure(fig, output / "roc_comparison.png")
+    out_file = save_figure(fig, output / filename)
     print(f"Saved {out_file}")
 
 
@@ -451,10 +456,13 @@ def plot_loss_curve(
     legend_title: str = "Muon Gun Simulation",
     model_name: str | None = None,
     log_dir: Path | None = None,
+    loss_runs: set[str] | None = None,
 ) -> dict | None:
     """Render CMS-style multi-model training/validation loss curve (and val TNR@99.9% curve for matchers)."""
     histories = [
         _load_model_loss_history(rk, ds, log_dir=log_dir)
+        if (loss_runs is None or rk in loss_runs or Path(rk).name in loss_runs)
+        else None
         for rk, ds in zip(run_keys, datasets)
     ]
     if not any(h is not None for h in histories):
@@ -550,12 +558,13 @@ def plot_loss_curve(
     print(f"Saved {out_file}")
 
     # Also render per-epoch Validation TNR@99.9% convergence curve when matcher histories exist
-    if all(h is not None and "val_tnr999" in h for h in histories):
+    if any(h is not None and "val_tnr999" in h for h in histories):
         fig2, ax2 = new_figure("square")
         handles2: list[Line2D] = []
         v_min, v_max = 100.0, 0.0
         for idx, (lbl, hist) in enumerate(zip(labels, histories)):
-            assert hist is not None
+            if hist is None or "val_tnr999" not in hist:
+                continue
             col, _ = SERIES_STYLES[idx % len(SERIES_STYLES)]
             lw = 2.6 if idx == n_models - 1 else 2.2
             ep = np.asarray(hist["epochs"], dtype=np.int32)
@@ -614,10 +623,22 @@ def main() -> int:
     ap.add_argument("--model-name", default=None, help="Optional model name subtitle shown under legend title")
     ap.add_argument("--roc-xmin", type=float, default=0.970)
     ap.add_argument("--roc-ymin", type=float, default=None)
+    ap.add_argument(
+        "--roc-zoom-ymin",
+        type=float,
+        default=None,
+        help="Optional second zoomed ROC plot (roc_comparison_zoom.png) with this y-axis minimum",
+    )
     ap.add_argument("--pt-legend-pos", choices=("auto", "bottom", "top"), default="auto")
     ap.add_argument("--com", type=float, default=None, help="Optional center-of-mass energy [TeV] (omit to hide)")
     ap.add_argument("--no-com", action="store_true", help="Explicitly omit center-of-mass energy label")
     ap.add_argument("--log-dir", type=Path, default=None, help="Optional directory containing matcher stdout logs for loss_curve.png")
+    ap.add_argument(
+        "--loss-runs",
+        nargs="+",
+        default=None,
+        help="Optional subset of --runs to include in loss_curve.png (preserves each run's color index)",
+    )
     ap.add_argument("--loss-only", action="store_true", help="Only render loss_curve.png (and val_tnr_curve.png) without streaming H5 evaluation")
     ap.add_argument("--local-cache", type=Path, default=None, help="Optional local NVMe dir to xrdcp-stage H5 files")
     args = ap.parse_args()
@@ -656,6 +677,8 @@ def main() -> int:
     all_phase2 = all(ds_tag.startswith("phase2") for ds_tag in resolved_ds_list)
     resolved_cms = format_cms_llabel(args.cms_label, data=False, phase2=all_phase2)
 
+    loss_run_set = set(args.loss_runs) if args.loss_runs else None
+
     if args.loss_only:
         loss_summary = plot_loss_curve(
             args.runs,
@@ -667,6 +690,7 @@ def main() -> int:
             legend_title=args.roc_title,
             model_name=args.model_name,
             log_dir=args.log_dir,
+            loss_runs=loss_run_set,
         )
         mj = out_dir / "compare_metrics.json"
         if loss_summary and mj.is_file():
@@ -690,6 +714,18 @@ def main() -> int:
         xmin=args.roc_xmin,
         ymin=args.roc_ymin,
     )
+    if args.roc_zoom_ymin is not None:
+        plot_roc_comparison(
+            entries,
+            out_dir,
+            cms_label=resolved_cms,
+            com=com,
+            legend_title=args.roc_title,
+            model_name=args.model_name,
+            xmin=args.roc_xmin,
+            ymin=args.roc_zoom_ymin,
+            filename="roc_comparison_zoom.png",
+        )
     plot_rejection_vs_pt(
         entries,
         out_dir,
@@ -709,6 +745,7 @@ def main() -> int:
         legend_title=args.roc_title,
         model_name=args.model_name,
         log_dir=args.log_dir,
+        loss_runs=loss_run_set,
     )
 
     summary = {
